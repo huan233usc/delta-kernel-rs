@@ -15,6 +15,9 @@
 //! the original (`PartialEq` on `LogSegmentFiles`, `Protocol`, `Metadata`, `Crc`, ...). A hint that
 //! does not round-trip exactly is not stored, and L2 then holds `SnapshotInfo` and plans only.
 //!
+//! The response wire hint and the L2 hint intentionally share [`FORMAT`]. If either side needs a
+//! format the other cannot read, split the version before sending different bytes.
+//!
 //! Rebuilding from a hint ([`rebuild`]) goes through `SnapshotBuilder::with_snapshot_hint`, which
 //! performs no engine IO; it runs with an engine whose every op fails, so a kernel change that
 //! starts reading storage there surfaces as an L2 miss instead of silent IO.
@@ -88,6 +91,7 @@ struct CrcWire {
     num_deleted_records: Option<i64>,
     num_deletion_vectors: Option<i64>,
     deleted_record_counts: Option<Vec<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     last_manifest_commit: Option<LastManifestCommit>,
 }
 
@@ -103,6 +107,44 @@ pub fn encode(snapshot: &Snapshot, table_root: &str) -> Result<Vec<u8>, String> 
         None => Ok(bytes),
         Some(what) => Err(format!("hint does not round-trip: {what} differs")),
     }
+}
+
+pub fn adaptive_metadata_state_reason(snapshot: &Snapshot) -> Result<Option<&'static str>, String> {
+    let hint = snapshot
+        .to_snapshot_hint()
+        .map_err(|e| format!("to_snapshot_hint: {e}"))?;
+    let protocol_has_amt = |features: Option<&[delta_kernel::table_features::TableFeature]>| {
+        features.is_some_and(|features| {
+            features.iter().any(|feature| {
+                matches!(
+                    feature.to_string().as_str(),
+                    "adaptiveMetadata" | "adaptiveMetadata-preview"
+                )
+            })
+        })
+    };
+    if protocol_has_amt(hint.protocol().reader_features())
+        || protocol_has_amt(hint.protocol().writer_features())
+    {
+        return Ok(Some("table protocol enables adaptiveMetadata-preview"));
+    }
+    if let Some(last_checkpoint) = hint.last_checkpoint_hint() {
+        let value = serde_json::to_value(last_checkpoint)
+            .map_err(|e| format!("serialize last checkpoint hint: {e}"))?;
+        if value.get("checkpointType").is_some() || value.get("amtCheckpoint").is_some() {
+            return Ok(Some("last-checkpoint hint carries adaptiveMetadata state"));
+        }
+    }
+    if hint
+        .crc()
+        .and_then(|crc| crc.last_manifest_commit())
+        .is_some()
+    {
+        return Ok(Some(
+            "CRC carries lastManifestCommit adaptiveMetadata state",
+        ));
+    }
+    Ok(None)
 }
 
 fn encode_hint(hint: &SnapshotHint) -> Result<Vec<u8>, String> {

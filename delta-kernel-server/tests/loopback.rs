@@ -867,16 +867,17 @@ async fn kernel_rev_or_feature_mismatch_is_version_mismatch() {
         "no op may be issued before the version check"
     );
 
-    let semantic_feature = SEMANTIC_KERNEL_FEATURES[0];
-    let mut req = request(&fx, 0, default_specs());
-    req.client
-        .as_mut()
-        .unwrap()
-        .kernel_features
-        .retain(|f| f != semantic_feature);
-    let err = run(&mut c, req, Behavior::default()).await.err();
-    assert_eq!(err.code, Code::VersionMismatch as i32);
-    assert!(err.message.contains(semantic_feature), "{}", err.message);
+    for semantic_feature in SEMANTIC_KERNEL_FEATURES {
+        let mut req = request(&fx, 0, default_specs());
+        req.client
+            .as_mut()
+            .unwrap()
+            .kernel_features
+            .retain(|f| f != semantic_feature);
+        let err = run(&mut c, req, Behavior::default()).await.err();
+        assert_eq!(err.code, Code::VersionMismatch as i32);
+        assert!(err.message.contains(semantic_feature), "{}", err.message);
+    }
 
     let mut req = request(&fx, 0, default_specs());
     req.client.as_mut().unwrap().kernel_features = reyden_kernel_features();
@@ -888,6 +889,29 @@ async fn kernel_rev_or_feature_mismatch_is_version_mismatch() {
     let mut req = request(&fx, 0, default_specs());
     req.client.as_mut().unwrap().kernel_features.reverse();
     run(&mut c, req, Behavior::default()).await.ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unknown_kernel_feature_is_version_mismatch_before_ops() {
+    let fx = fixture("table-without-dv-small");
+    let server = TestServer::start().await;
+    let mut c = server.client().await;
+    let mut req = request(&fx, 0, default_specs());
+    req.client
+        .as_mut()
+        .unwrap()
+        .kernel_features
+        .push("future-kernel-feature".into());
+
+    let out = run(&mut c, req, Behavior::default()).await;
+    let ops = out.ops.clone();
+    let err = out.err();
+    assert_eq!(err.code, Code::VersionMismatch as i32);
+    assert!(err.message.contains("future-kernel-feature"), "{err:?}");
+    assert!(
+        ops.is_empty(),
+        "unknown client features must be rejected before any op"
+    );
 }
 
 fn reyden_kernel_features() -> Vec<String> {
@@ -936,25 +960,20 @@ async fn cache_key_ignores_engine_name_and_dbr_version() {
         let fx = fixture("table-without-dv-small");
         let server = TestServer::start().await;
         let mut c = server.client().await;
+        let features: Vec<String> = KERNEL_FEATURES.iter().map(|s| s.to_string()).collect();
 
         let dbr = engine_request(
             &fx,
             empty_table_id,
             "dbr",
             "15.4.x-scala2.12",
-            KERNEL_FEATURES.iter().map(|s| s.to_string()).collect(),
+            features.clone(),
         );
         let (first, _) = run(&mut c, dbr, Behavior::default()).await.ok();
         assert_eq!(resolved(&first), ResolveKind::FullBuild);
         assert_eq!(server.stats().await.builds_started, 1);
 
-        let reyden = engine_request(
-            &fx,
-            empty_table_id,
-            "reyden",
-            "reyden-0.1",
-            reyden_kernel_features(),
-        );
+        let reyden = engine_request(&fx, empty_table_id, "reyden", "reyden-0.1", features);
         let (second, ops) = run(&mut c, reyden, Behavior::default()).await.ok();
         assert_eq!(resolved(&second), ResolveKind::CacheHit);
         assert!(ops.is_empty());
@@ -963,6 +982,75 @@ async fn cache_key_ignores_engine_name_and_dbr_version() {
             1,
             "engine identity and dbr_version must not split L1"
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reyden_without_amt_gets_no_hint_or_plan_for_amt_table() {
+    let fx = adaptive_metadata_fixture();
+    let server = TestServer::start().await;
+    let mut c = server.client().await;
+    let mut req = request(&fx, 0, vec![spec_json()]);
+    req.include_snapshot_hint = true;
+    let client = req.client.as_mut().unwrap();
+    client.engine_name = "reyden".into();
+    client.dbr_version = "reyden-dev".into();
+    client.kernel_features = reyden_kernel_features();
+
+    let (resp, _) = run(&mut c, req, Behavior::default()).await.ok();
+    assert!(
+        resp.snapshot_hint.is_empty(),
+        "non-AMT client must not receive an AMT hint"
+    );
+    assert_eq!(
+        resp.snapshot_hint_status,
+        proto::SnapshotHintStatus::SnapshotHintUnsupportedClientFeatures as i32
+    );
+    assert!(
+        resp.snapshot_hint_reason
+            .contains("adaptive-metadata-in-dev"),
+        "{}",
+        resp.snapshot_hint_reason
+    );
+    assert_eq!(resp.prefetched_plans.len(), 1);
+    match resp.prefetched_plans[0].result.as_ref().unwrap() {
+        scan_plan_result::Result::Unsupported(e) => {
+            assert_eq!(e.code, Code::Unsupported as i32);
+            assert!(
+                e.message.contains("adaptive-metadata-in-dev"),
+                "{}",
+                e.message
+            );
+            let kernel = e.kernel_error.as_ref().expect("kernel error");
+            assert_eq!(kernel.code, codes::UNSUPPORTED);
+        }
+        other => panic!("expected unsupported AMT plan gate, got {other:?}"),
+    }
+
+    let mut scan_req = plan_request(&resp, spec_json());
+    let scan_client = scan_req.client.as_mut().unwrap();
+    scan_client.engine_name = "reyden".into();
+    scan_client.dbr_version = "reyden-dev".into();
+    scan_client.kernel_features = reyden_kernel_features();
+    let scan = run_scan_plan(&mut c, scan_req, Behavior::default()).await;
+    let scan_ops = scan.ops.clone();
+    let scan_resp = scan.ok().0;
+    assert!(
+        scan_ops.is_empty(),
+        "GetScanPlan AMT gate must not issue plan IO"
+    );
+    match scan_resp.plan.unwrap().result.as_ref().unwrap() {
+        scan_plan_result::Result::Unsupported(e) => {
+            assert_eq!(e.code, Code::Unsupported as i32);
+            assert!(
+                e.message.contains("adaptive-metadata-in-dev"),
+                "{}",
+                e.message
+            );
+            let kernel = e.kernel_error.as_ref().expect("kernel error");
+            assert_eq!(kernel.code, codes::UNSUPPORTED);
+        }
+        other => panic!("expected unsupported AMT GetScanPlan gate, got {other:?}"),
     }
 }
 

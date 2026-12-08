@@ -53,22 +53,25 @@ advertised `kernel_features` list for diagnostics and DBR compatibility.
 `ClientInfo.kernel_rev` must equal `28eef3be25d503eb43f91f4904011c8256f648fb`. To change the
 expected rev, set `DELTA_KERNEL_SERVER_KERNEL_REV` at build time.
 
-`ClientInfo.kernel_features` is compared only on the semantic subset that can change the
-cross-engine snapshot or scan-plan contract. Extra non-semantic features and missing
-non-semantic features are accepted, so DBR and Reyden builds at the same `kernel_rev` can share
-one server and cache.
+`ClientInfo.kernel_features` is fail-closed and then compared only on the semantic subset that can
+change the cross-engine snapshot or scan-plan contract. Unknown feature names fail with
+`VERSION_MISMATCH` before any op is issued. Known non-semantic features may differ, so DBR and
+Reyden builds at the same `kernel_rev` can share one server and cache.
 
 | semantic feature | why it must match |
 |---|---|
 | `declarative-plans` | gates the scan-plan IR and proto contract returned by `GetScanPlan` and `prefetched_plans` |
 | `geo-type-in-dev` | gates geospatial schema, stats and plan-proto conversion behavior; without it a client can interpret geospatial snapshots or plans differently |
 
-Non-semantic examples include Arrow ABI selection (`arrow-60`), test helpers (`test-utils`),
+Allowed non-semantic features are Arrow ABI selection (`arrow-60`), test helpers (`test-utils`),
 writer-only checks (`check-constraints-in-dev`, `checkpoint-protection`), FFI-only UC integration
-(`delta-kernel-unity-catalog`), `internal-api`, `default-engine-base`, and
-`adaptive-metadata-in-dev`. Runtime table-protocol checks still decide whether a particular table is
-supported by the client after it rebuilds a snapshot. A semantic mismatch fails with
-`VERSION_MISMATCH` and names the differing feature before any op is issued.
+(`delta-kernel-unity-catalog`), `internal-api`, `default-engine-*` variants, and
+`adaptive-metadata-in-dev`. `adaptive-metadata-in-dev` is handled per table: if the client omits it
+and a resolved table needs adaptive metadata (`adaptiveMetadata-preview`/`adaptiveMetadata` protocol
+state, AMT checkpoint state, or CRC `lastManifestCommit` state), the snapshot response still
+succeeds but no hint is returned and each requested plan is `UNSUPPORTED` with a kernel
+`Unsupported` error. A semantic mismatch fails with `VERSION_MISMATCH` and names the differing
+feature before any op is issued.
 
 ## Run
 
@@ -329,13 +332,24 @@ Never written to L2:
     have crate-private fields and no `Serialize`, so they go through the public `From<Add> for
     Scalar` and back through `Add`'s `Deserialize`.
 - **`with_snapshot_hint` does no engine IO.**
-- **Encoding is verified:** `hint::encode` decodes its own output and compares every component
-  (`PartialEq`). A hint that does not round-trip is not stored; the entry then holds info and
-  plans only, and an L2 hit falls back to a build.
+- **Encoding is verified and nonfatal:** `hint::encode` decodes its own output and compares every
+  component (`PartialEq`). A hint that does not round-trip is not stored; the entry then holds info
+  and plans only, and an L2 hit falls back to a build. On the response path, encode failure returns
+  a successful snapshot response with empty `snapshot_hint`, status `SNAPSHOT_HINT_ENCODE_FAILED`
+  and a reason.
 - **Wire opt-in:** `GetSnapshotRequest.include_snapshot_hint` asks the server to include
-  `GetSnapshotResponse.snapshot_hint` and `snapshot_hint_format`. Without the flag the bytes are
-  absent. The hint contains log identity, protocol, metadata, checkpoint hint and CRC state only;
-  request auth, bearer tokens and storage credentials are never encoded.
+  `GetSnapshotResponse.snapshot_hint` and `snapshot_hint_format`. `snapshot_hint_status` and
+  `snapshot_hint_reason` explain why bytes are present or absent. Without the flag the bytes are
+  absent with `SNAPSHOT_HINT_NOT_REQUESTED`.
+- **No reusable hints for unsafe state:** staged-tail snapshots succeed with empty
+  `snapshot_hint`, `SNAPSHOT_HINT_STAGED_TAIL`, and a reason. Clients without
+  `adaptive-metadata-in-dev` receive no hint for AMT tables or snapshots carrying AMT-only hint/CRC
+  state, and their requested plans are per-plan `UNSUPPORTED`.
+- **Wire format:** the wire hint and L2 hint intentionally share `hint::FORMAT`. AMT-only fields are
+  optional/tagged and omitted when absent, so a non-AMT decoder can decode every non-AMT hint the
+  server sends to a client without `adaptive-metadata-in-dev`.
+- **Secrets:** the hint contains log identity, protocol, metadata, checkpoint hint and CRC state
+  only; request auth, bearer tokens and storage credentials are never encoded.
 - **Result:** all fixtures below round-trip, and the rebuilt snapshots give equal `SnapshotInfo`,
   CRC state and normalized plans (`tests/v10.rs`), including `crc-full`'s inline `allFiles` and
   a log-compaction table.
@@ -547,6 +561,7 @@ recorded confirmation time. All of this completes before `bind`.
   `TableRef.table_id` (or all send it empty, which falls back to the normalized location), the same
   normalized `TableRef.location`, and the same target: exact `version`, path-based `latest`, or
   catalog `max_catalog_version` plus the same canonical log tail `(version, location, size)`.
+  They must also run the same `kernel_rev` and match the semantic kernel feature subset above.
   Exact-version callers that send `expected_log_segment` must send the same canonical segment to
   hit the same instance. Plan entries additionally require identical `ScanPlanSpec` bytes.
 - **Coalescing**: builds coalesce on `(table_id, location, target version)`; plan generation

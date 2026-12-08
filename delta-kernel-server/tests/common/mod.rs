@@ -260,6 +260,37 @@ pub fn table_with_protocol(protocol: &str) -> Fixture {
     }
 }
 
+pub fn adaptive_metadata_fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("adaptive_metadata_table");
+    let log = root.join("_delta_log");
+    std::fs::create_dir_all(&log).unwrap();
+    let schema = r#"{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{\"delta.columnMapping.id\":1,\"delta.columnMapping.physicalName\":\"col-id\"}}]}"#;
+    let commit = format!(
+        "{{\"commitInfo\":{{\"timestamp\":1700000000000,\"inCommitTimestamp\":1700000000000,\
+         \"operation\":\"CREATE TABLE\",\"txnId\":\"amt-0\"}}}}\n\
+         {{\"protocol\":{{\"minReaderVersion\":3,\"minWriterVersion\":7,\
+         \"readerFeatures\":[\"adaptiveMetadata-preview\",\"columnMapping\",\"deletionVectors\"],\
+         \"writerFeatures\":[\"adaptiveMetadata-preview\",\"columnMapping\",\"deletionVectors\",\
+         \"rowTracking\",\"domainMetadata\",\"inCommitTimestamp\"]}}}}\n\
+         {{\"metaData\":{{\"id\":\"adaptive-metadata-table\",\"format\":{{\"provider\":\"parquet\",\
+         \"options\":{{}}}},\"schemaString\":\"{schema}\",\"partitionColumns\":[],\
+         \"configuration\":{{\"delta.columnMapping.mode\":\"id\",\
+         \"delta.columnMapping.maxColumnId\":\"1\",\"delta.enableDeletionVectors\":\"true\",\
+         \"delta.enableRowTracking\":\"true\",\"delta.enableInCommitTimestamps\":\"true\"}},\
+         \"createdTime\":1700000000000}}}}\n"
+    );
+    std::fs::write(log.join(format!("{:020}.json", 0)), commit).unwrap();
+    let root = root.canonicalize().unwrap();
+    let url = Url::from_directory_path(&root).unwrap();
+    Fixture {
+        _dir: dir,
+        root,
+        url,
+        table_id: "adaptive-metadata-table".into(),
+    }
+}
+
 // ------------------------------------------------------------------------------------------------
 // Catalog-managed fixture
 // ------------------------------------------------------------------------------------------------

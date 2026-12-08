@@ -20,13 +20,13 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use delta_kernel::engine::plans::PlanBasedEngine;
 use delta_kernel::path::{LogPathFileType, ParsedLogPath};
-use delta_kernel::{LogPath, Snapshot, SnapshotRef};
+use delta_kernel::{KernelError, LogPath, Snapshot, SnapshotRef};
 use futures::StreamExt as _;
 use sha2::Digest as _;
 use tokio::sync::{OnceCell, watch};
@@ -36,7 +36,7 @@ use crate::creds::{
 };
 use crate::errors::{
     CATALOG_STATE_REQUIRED_PREFIX, LOCAL_IO_FAILED_PREFIX, OP_FAILED_PREFIX, ServerError,
-    catalog_state_required, classify_build_error, classify_kernel_error,
+    catalog_state_required, classify_build_error, classify_kernel_error, to_wire_kernel_error,
 };
 use crate::executor::{LocalCtx, OpChannel, RemotePlanExecutor, StreamPort};
 use crate::file_store::FileStore;
@@ -79,6 +79,18 @@ pub const KERNEL_FEATURES: &[&str] = &[
 /// `geo-type-in-dev` gates geospatial schema, stats and plan-proto conversion behavior, so a
 /// client built without it can interpret geospatial snapshots or plans differently.
 pub const SEMANTIC_KERNEL_FEATURES: &[&str] = &["declarative-plans", "geo-type-in-dev"];
+
+const AMT_KERNEL_FEATURE: &str = "adaptive-metadata-in-dev";
+const AMT_TABLE_FEATURES: &[&str] = &["adaptiveMetadata", "adaptiveMetadata-preview"];
+const KNOWN_NON_SEMANTIC_KERNEL_FEATURES: &[&str] = &[
+    "delta-kernel-unity-catalog",
+    "checkpoint-protection",
+    "check-constraints-in-dev",
+    "arrow-60",
+    "test-utils",
+    "internal-api",
+    AMT_KERNEL_FEATURE,
+];
 
 const DEFAULT_OP_DEADLINE: Duration = Duration::from_secs(60);
 /// Default `--l2-build-deadline-ms`.
@@ -186,6 +198,24 @@ pub fn tail_digest(tail: &TailId) -> String {
     sha_hex(&serde_json::to_vec(tail).expect("tail ids always serialize"))
 }
 
+fn is_known_kernel_feature(feature: &str) -> bool {
+    SEMANTIC_KERNEL_FEATURES.contains(&feature)
+        || KNOWN_NON_SEMANTIC_KERNEL_FEATURES.contains(&feature)
+        || feature.starts_with("default-engine-")
+}
+
+fn client_has_kernel_feature(client: Option<&proto::ClientInfo>, feature: &str) -> bool {
+    client.is_some_and(|client| client.kernel_features.iter().any(|f| f == feature))
+}
+
+fn protocol_feature_list_has_amt(features: Option<&proto::FeatureList>) -> bool {
+    features.is_some_and(|list| {
+        list.features
+            .iter()
+            .any(|feature| AMT_TABLE_FEATURES.contains(&feature.as_str()))
+    })
+}
+
 /// `{table_key}` of L2 keys: the UC table id when it is a UUID, else sha256 of the canonical
 /// location (SPEC v10.3).
 pub fn l2_table_key(table_id: &str, location: &str) -> String {
@@ -243,6 +273,9 @@ pub struct Instance {
     /// Set once the instance is in L1. Only such instances (never staged-tail or tainted
     /// results) write plans to L2.
     cached: AtomicBool,
+    /// Memoized encoded snapshot hint bytes. `Err` is memoized too so unencodable snapshots stay
+    /// nonfatal and cheap on repeated requests.
+    snapshot_hint: OnceLock<Result<Vec<u8>, String>>,
 }
 
 enum PlanSlot {
@@ -261,13 +294,14 @@ impl Instance {
         catalog_tail: Option<TailId>,
         l2_table: String,
         tick: u64,
+        snapshot_hint: Option<Result<Vec<u8>, String>>,
     ) -> Self {
         let segment_id = info.log_segment.as_ref().map(segment_id);
         let seg_hex = segment_id
             .as_ref()
             .map(SegmentId::digest)
             .unwrap_or_default();
-        Self {
+        let this = Self {
             snapshot,
             info,
             plans: Mutex::default(),
@@ -278,7 +312,12 @@ impl Instance {
             seg_hex,
             l2_table,
             cached: AtomicBool::new(false),
+            snapshot_hint: OnceLock::new(),
+        };
+        if let Some(hint) = snapshot_hint {
+            let _ = this.snapshot_hint.set(hint);
         }
+        this
     }
 
     /// Whether the client's expected segment names the same files as this instance's.
@@ -302,6 +341,20 @@ impl Instance {
         self.snapshot.estimated_owned_heap_size_bytes()
             + prost::Message::encoded_len(&self.info)
             + plans
+            + self
+                .snapshot_hint
+                .get()
+                .map(|hint| match hint {
+                    Ok(bytes) => bytes.len(),
+                    Err(why) => why.len(),
+                })
+                .unwrap_or_default()
+    }
+
+    fn snapshot_hint(&self, location: &str) -> Result<Vec<u8>, String> {
+        self.snapshot_hint
+            .get_or_init(|| crate::hint::encode(&self.snapshot, location))
+            .clone()
     }
 }
 
@@ -691,6 +744,7 @@ impl SnapshotStore for L1Cache {
             None,
             table.to_string(),
             self.tick(),
+            None,
         ));
         self.insert(&key, inst);
         Ok(())
@@ -1221,6 +1275,14 @@ impl Core {
                 ),
             ));
         }
+        for feature in &client.kernel_features {
+            if !is_known_kernel_feature(feature) {
+                return Err(ServerError::new(
+                    Code::VersionMismatch,
+                    format!("unknown kernel feature {feature}"),
+                ));
+            }
+        }
         for feature in SEMANTIC_KERNEL_FEATURES {
             let client_has = client.kernel_features.iter().any(|f| f == feature);
             let server_has = KERNEL_FEATURES.contains(feature);
@@ -1245,11 +1307,76 @@ impl Core {
         &self,
         instance: &Instance,
         location: &str,
-    ) -> Result<(Vec<u8>, u32), ServerError> {
-        let hint = crate::hint::encode(&instance.snapshot, location).map_err(|e| {
-            ServerError::new(Code::Unsupported, format!("snapshot_hint unavailable: {e}"))
-        })?;
-        Ok((hint, crate::hint::FORMAT))
+        client: Option<&proto::ClientInfo>,
+        include_snapshot_hint: bool,
+    ) -> (Vec<u8>, u32, proto::SnapshotHintStatus, String) {
+        if !include_snapshot_hint {
+            return (
+                Vec::new(),
+                0,
+                proto::SnapshotHintStatus::SnapshotHintNotRequested,
+                "snapshot_hint was not requested".into(),
+            );
+        }
+        if has_staged_commits(&instance.snapshot) {
+            return (
+                Vec::new(),
+                0,
+                proto::SnapshotHintStatus::SnapshotHintStagedTail,
+                "snapshot contains staged commits".into(),
+            );
+        }
+        if !client_has_kernel_feature(client, AMT_KERNEL_FEATURE)
+            && let Some(reason) = Self::adaptive_metadata_required_reason(instance)
+        {
+            return (
+                Vec::new(),
+                0,
+                proto::SnapshotHintStatus::SnapshotHintUnsupportedClientFeatures,
+                format!("{AMT_KERNEL_FEATURE} required: {reason}"),
+            );
+        }
+        match instance.snapshot_hint(location) {
+            Ok(hint) => (
+                hint,
+                crate::hint::FORMAT,
+                proto::SnapshotHintStatus::SnapshotHintAvailable,
+                String::new(),
+            ),
+            Err(why) => (
+                Vec::new(),
+                0,
+                proto::SnapshotHintStatus::SnapshotHintEncodeFailed,
+                format!("snapshot_hint unavailable: {why}"),
+            ),
+        }
+    }
+
+    fn adaptive_metadata_required_reason(instance: &Instance) -> Option<String> {
+        if let Some(protocol) = instance.info.protocol.as_ref()
+            && (protocol_feature_list_has_amt(protocol.reader_features.as_ref())
+                || protocol_feature_list_has_amt(protocol.writer_features.as_ref()))
+        {
+            return Some("table protocol enables adaptiveMetadata-preview".into());
+        }
+        match crate::hint::adaptive_metadata_state_reason(&instance.snapshot) {
+            Ok(Some(reason)) => Some(reason.into()),
+            Ok(None) | Err(_) => None,
+        }
+    }
+
+    fn unsupported_amt_plan(reason: &str) -> proto::ScanPlanResult {
+        let message = format!("{AMT_KERNEL_FEATURE} required: {reason}");
+        let kernel_error = KernelError::unsupported(message.clone());
+        proto::ScanPlanResult {
+            result: Some(proto::scan_plan_result::Result::Unsupported(proto::Error {
+                code: Code::Unsupported as i32,
+                message,
+                retryable: false,
+                kernel_error: Some(to_wire_kernel_error(&kernel_error)),
+            })),
+            cache_hit: false,
+        }
     }
 
     /// `(cache key, normalized location, parsed URL)` of a request's table.
@@ -1380,19 +1507,28 @@ impl Core {
 
         let plan_started = Instant::now();
         let mut plans = Vec::with_capacity(req.prefetch_plans.len());
+        let amt_plan_gate = (!client_has_kernel_feature(req.client.as_ref(), AMT_KERNEL_FEATURE))
+            .then(|| Self::adaptive_metadata_required_reason(&instance))
+            .flatten();
         for spec in &req.prefetch_plans {
-            plans.push(self.plan_for(&instance, spec, port, &io).await?);
+            if let Some(reason) = &amt_plan_gate {
+                plans.push(Self::unsupported_amt_plan(reason));
+            } else {
+                plans.push(self.plan_for(&instance, spec, port, &io).await?);
+            }
         }
         let plan_us = plan_started.elapsed().as_micros() as i64;
         instance.last_used.store(self.tick(), Ordering::Relaxed);
         // Plans grew the instance; re-apply the memory bound.
         self.l1.evict_global();
 
-        let (snapshot_hint, snapshot_hint_format) = if req.include_snapshot_hint {
-            self.snapshot_hint(&instance, &location)?
-        } else {
-            (Vec::new(), 0)
-        };
+        let (snapshot_hint, snapshot_hint_format, snapshot_hint_status, snapshot_hint_reason) =
+            self.snapshot_hint(
+                &instance,
+                &location,
+                req.client.as_ref(),
+                req.include_snapshot_hint,
+            );
 
         Ok(proto::GetSnapshotResponse {
             version: instance.version(),
@@ -1404,6 +1540,8 @@ impl Core {
             r#ref: Some(self.snapshot_ref(&table, &instance)),
             snapshot_hint,
             snapshot_hint_format,
+            snapshot_hint_status: snapshot_hint_status as i32,
+            snapshot_hint_reason,
         })
     }
 
@@ -1485,7 +1623,13 @@ impl Core {
         }
         let resolve_us = started.elapsed().as_micros() as i64;
         let plan_started = Instant::now();
-        let plan = self.plan_for(&instance, spec, port, &io).await?;
+        let plan = if !client_has_kernel_feature(req.client.as_ref(), AMT_KERNEL_FEATURE)
+            && let Some(reason) = Self::adaptive_metadata_required_reason(&instance)
+        {
+            Self::unsupported_amt_plan(&reason)
+        } else {
+            self.plan_for(&instance, spec, port, &io).await?
+        };
         let plan_us = plan_started.elapsed().as_micros() as i64;
         instance.last_used.store(self.tick(), Ordering::Relaxed);
         self.l1.evict_global();
@@ -1846,8 +1990,8 @@ impl Core {
         snap: &StoredSnapshot<Vec<u8>>,
         catalog_tail: Option<TailId>,
     ) -> Result<Arc<Instance>, String> {
-        let hint = snap
-            .payload
+        let encoded_hint = snap.payload.clone();
+        let hint = encoded_hint
             .clone()
             .ok_or("entry has no snapshot hint (not encodable losslessly)")?;
         let root = location.to_string();
@@ -1874,6 +2018,7 @@ impl Core {
             catalog_tail,
             l2_table_key(&key.0, &key.1),
             self.tick(),
+            encoded_hint.map(Ok),
         )))
     }
 
@@ -2301,6 +2446,7 @@ impl Core {
                     catalog_tail,
                     l2_table_key(&key.0, &key.1),
                     self.tick(),
+                    hint.clone(),
                 ));
                 if cacheable {
                     let inserted = self.l1.insert(key, instance);
@@ -2589,3 +2735,51 @@ const _: () = {
     assert_send_sync::<Snapshot>();
     assert_send_sync::<delta_kernel::scan::Scan>();
 };
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use delta_kernel::engine::sync::plan::SyncPlanExecutor;
+
+    use super::*;
+
+    #[test]
+    fn snapshot_hint_encode_failure_is_nonfatal() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../kernel/tests/data/table-without-dv-small")
+            .canonicalize()
+            .unwrap();
+        let table_root = url::Url::from_directory_path(root).unwrap().to_string();
+        let engine = PlanBasedEngine::new(None, Arc::new(SyncPlanExecutor::default()));
+        let snapshot = Snapshot::builder_for(&table_root)
+            .at_version(0)
+            .build(&engine)
+            .unwrap();
+        let info = compute_snapshot_info(&snapshot, &engine).unwrap();
+        let instance = Instance::new(
+            snapshot,
+            info,
+            None,
+            "test-table".into(),
+            0,
+            Some(Err("forced encode failure".into())),
+        );
+        let client = proto::ClientInfo {
+            dbr_version: "unit".into(),
+            kernel_rev: KERNEL_REV.into(),
+            kernel_features: KERNEL_FEATURES.iter().map(|s| s.to_string()).collect(),
+            op_deadline_ms: 0,
+            engine_name: "unit".into(),
+        };
+        let core = Core::new("unit".into(), CacheConfig::default());
+
+        let (bytes, format, status, reason) =
+            core.snapshot_hint(&instance, &table_root, Some(&client), true);
+
+        assert!(bytes.is_empty());
+        assert_eq!(format, 0);
+        assert_eq!(status, proto::SnapshotHintStatus::SnapshotHintEncodeFailed);
+        assert!(reason.contains("forced encode failure"), "{reason}");
+    }
+}

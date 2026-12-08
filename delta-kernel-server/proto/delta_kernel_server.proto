@@ -180,6 +180,15 @@ message KernelError {
 }
 
 // ---------- response ----------
+enum SnapshotHintStatus {
+  SNAPSHOT_HINT_STATUS_UNSPECIFIED = 0;
+  SNAPSHOT_HINT_AVAILABLE = 1;
+  SNAPSHOT_HINT_NOT_REQUESTED = 2;
+  SNAPSHOT_HINT_STAGED_TAIL = 3;
+  SNAPSHOT_HINT_UNSUPPORTED_CLIENT_FEATURES = 4;
+  SNAPSHOT_HINT_ENCODE_FAILED = 5;
+}
+
 message GetSnapshotResponse {
   int64 version = 1;
   SnapshotInfo info = 2;
@@ -190,6 +199,8 @@ message GetSnapshotResponse {
   SnapshotRef ref = 7;                           // v10
   bytes snapshot_hint = 8;                        // v14, set only when requested
   uint32 snapshot_hint_format = 9;                // v14, delta-kernel-server hint format
+  SnapshotHintStatus snapshot_hint_status = 10;   // v14-r2, why snapshot_hint is present/absent
+  string snapshot_hint_reason = 11;               // v14-r2, human-readable status detail
 }
 
 message SnapshotInfo {

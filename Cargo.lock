@@ -1628,6 +1628,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "delta-kernel-server-no-amt-decoder-test"
+version = "0.30.1"
+dependencies = [
+ "delta-kernel-server",
+ "delta_kernel",
+ "serde",
+ "serde_json",
+ "url",
+ "zstd 0.13.3",
+]
+
+[[package]]
 name = "delta-kernel-unity-catalog"
 version = "0.2.0"
 dependencies = [

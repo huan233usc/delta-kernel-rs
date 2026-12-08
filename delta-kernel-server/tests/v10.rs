@@ -993,16 +993,33 @@ async fn get_snapshot_hint_is_opt_in_and_rebuilds_with_zero_io() {
         .0;
     assert!(no_hint.snapshot_hint.is_empty());
     assert_eq!(no_hint.snapshot_hint_format, 0);
+    assert_eq!(
+        no_hint.snapshot_hint_status,
+        proto::SnapshotHintStatus::SnapshotHintNotRequested as i32
+    );
 
-    let mut exact = request(&fx, 0, vec![]);
+    let exact_fx = fixture("basic_partitioned");
+    assert!(
+        latest_version(&exact_fx) > 0,
+        "exact-version hint test must use a non-latest version"
+    );
+    let mut exact = request(&exact_fx, 0, vec![]);
     exact.include_snapshot_hint = true;
     let exact_resp = run(&mut c, exact, Behavior::default()).await.ok().0;
-    assert_hint_rebuilds_to_direct(&exact_resp, &local_snapshot(&fx, Some(0)));
+    assert_eq!(
+        exact_resp.snapshot_hint_status,
+        proto::SnapshotHintStatus::SnapshotHintAvailable as i32
+    );
+    assert_hint_rebuilds_to_direct(&exact_resp, &local_snapshot(&exact_fx, Some(0)));
 
     let path_fx = fixture("basic_partitioned");
     let mut latest = latest_request(&path_fx, 0, vec![]);
     latest.include_snapshot_hint = true;
     let latest_resp = run(&mut c, latest, Behavior::default()).await.ok().0;
+    assert_eq!(
+        latest_resp.snapshot_hint_status,
+        proto::SnapshotHintStatus::SnapshotHintAvailable as i32
+    );
     assert_hint_rebuilds_to_direct(&latest_resp, &local_snapshot(&path_fx, None));
 
     let cm = cm_fixture();
@@ -1012,7 +1029,59 @@ async fn get_snapshot_hint_is_opt_in_and_rebuilds_with_zero_io() {
     catalog.include_snapshot_hint = true;
     let direct = local_catalog_snapshot(&cm, &catalog).unwrap();
     let catalog_resp = run(&mut c, catalog, Behavior::default()).await.ok().0;
+    assert_eq!(
+        catalog_resp.snapshot_hint_status,
+        proto::SnapshotHintStatus::SnapshotHintAvailable as i32
+    );
     assert_hint_rebuilds_to_direct(&catalog_resp, &direct);
+
+    let token = "secret-bearer-token-v14-r2";
+    let mut with_token = with_auth(request(&fx, 0, vec![]), token);
+    with_token.include_snapshot_hint = true;
+    let token_resp = run(&mut c, with_token, Behavior::default()).await.ok().0;
+    assert!(!token_resp.snapshot_hint.is_empty());
+    assert!(
+        !token_resp
+            .snapshot_hint
+            .windows(token.len())
+            .any(|window| window == token.as_bytes()),
+        "bearer token bytes must not appear in snapshot_hint"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_hint_is_suppressed_for_staged_tail_until_published() {
+    let fx = cm_fixture();
+    let v1 = cm_publish(&fx, 1);
+    let staged_v2 = cm_stage(&fx, 2);
+    let server = TestServer::start().await;
+    let mut c = server.client().await;
+
+    let mut staged = cm_request(&fx, 2, std::slice::from_ref(&staged_v2));
+    staged.include_snapshot_hint = true;
+    let (staged_resp, _) = run(&mut c, staged, Behavior::default()).await.ok();
+    assert_eq!(seg(&staged_resp).delta_is_staged.last(), Some(&true));
+    assert!(staged_resp.snapshot_hint.is_empty());
+    assert_eq!(staged_resp.snapshot_hint_format, 0);
+    assert_eq!(
+        staged_resp.snapshot_hint_status,
+        proto::SnapshotHintStatus::SnapshotHintStagedTail as i32
+    );
+    assert!(
+        staged_resp.snapshot_hint_reason.contains("staged"),
+        "{}",
+        staged_resp.snapshot_hint_reason
+    );
+
+    let published_v2 = cm_publish(&fx, 2);
+    let mut published = cm_request(&fx, 2, &[v1, published_v2]);
+    published.include_snapshot_hint = true;
+    let (published_resp, _) = run(&mut c, published, Behavior::default()).await.ok();
+    assert!(!published_resp.snapshot_hint.is_empty());
+    assert_eq!(
+        published_resp.snapshot_hint_status,
+        proto::SnapshotHintStatus::SnapshotHintAvailable as i32
+    );
 }
 
 // ------------------------------------------------------------------------------------------------
