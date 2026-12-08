@@ -132,7 +132,7 @@ impl PlanExecutor for CountingNoIo {
 }
 
 #[test]
-fn reyden_feature_list_matches_universe_origin_master() {
+fn non_amt_reyden_decoder_rebuilds_amt_built_server_hint_with_zero_io() {
     assert_eq!(
         REYDEN_KERNEL_FEATURES,
         [
@@ -148,10 +148,7 @@ fn reyden_feature_list_matches_universe_origin_master() {
     );
     assert!(!REYDEN_KERNEL_FEATURES.contains(&"adaptive-metadata-in-dev"));
     assert!(!REYDEN_KERNEL_FEATURES.contains(&"delta-kernel-unity-catalog"));
-}
 
-#[test]
-fn non_amt_reyden_decoder_rebuilds_amt_built_server_hint_with_zero_io() {
     let table_root = include_str!(concat!(env!("OUT_DIR"), "/crc_full_table_root.txt"));
     let hint_bytes = include_bytes!(concat!(env!("OUT_DIR"), "/crc_full_v0_server_hint.bin"));
     let hint = decode(hint_bytes, table_root).expect("decode server hint without AMT");
