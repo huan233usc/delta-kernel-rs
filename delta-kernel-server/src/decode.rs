@@ -258,6 +258,7 @@ fn agg(a: pp::Agg) -> KernelResult<Agg> {
         Func::Sum(m) => Agg::Sum(column(m.value)?),
         Func::Count(m) => Agg::Count(column(m.value)?),
         Func::CountStar(_) => Agg::CountStar,
+        Func::FirstNonNull(m) => Agg::FirstNonNull(column(m.value)?),
         Func::MinNonNullBy(m) => Agg::MinNonNullBy(by(m.value, m.null_sentinel, m.key)?),
         Func::MaxNonNullBy(m) => Agg::MaxNonNullBy(by(m.value, m.null_sentinel, m.key)?),
     })

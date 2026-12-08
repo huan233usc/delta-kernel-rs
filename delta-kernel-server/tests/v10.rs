@@ -5,13 +5,15 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::*;
+use delta_kernel::engine::plans::PlanBasedEngine;
 use delta_kernel::history_manager::{
     HistoryCommitType, first_version_after, get_earliest_commit, latest_version_as_of,
 };
+use delta_kernel::{KernelError, Operation, PlanExecutor, PlanResult, Snapshot};
 use delta_kernel_server::cache::{CacheConfig, KERNEL_REV};
 use delta_kernel_server::errors::codes;
 use delta_kernel_server::file_store::FileStore;
@@ -312,6 +314,7 @@ async fn non_kernel_error_leaves_kernel_error_unset() {
         client: Some(client_info()),
         expected_log_segment: None,
         auth: None,
+        include_snapshot_hint: false,
     };
     let err = run(&mut c, req, Behavior::default()).await.err();
     assert_eq!(err.code, Code::Internal as i32, "{err:?}");
@@ -922,6 +925,94 @@ fn snapshot_hints_round_trip_and_sizes() {
         ));
     }
     eprintln!("measured entry sizes:\n{}", rows.join("\n"));
+}
+
+#[derive(Debug)]
+struct CountingNoIo {
+    ops: Arc<AtomicUsize>,
+}
+
+impl PlanExecutor for CountingNoIo {
+    fn execute_op(&self, _op: Operation) -> delta_kernel::KernelResult<PlanResult> {
+        self.ops.fetch_add(1, Ordering::Relaxed);
+        Err(KernelError::internal_error(
+            "snapshot hint rebuild attempted engine IO",
+        ))
+    }
+}
+
+fn rebuild_from_response_hint(
+    resp: &proto::GetSnapshotResponse,
+) -> (delta_kernel::SnapshotRef, usize) {
+    assert_eq!(
+        resp.snapshot_hint_format,
+        delta_kernel_server::hint::FORMAT,
+        "hint format"
+    );
+    assert!(!resp.snapshot_hint.is_empty(), "snapshot_hint is present");
+    let info = resp.info.as_ref().unwrap();
+    let hint = delta_kernel_server::hint::decode(&resp.snapshot_hint, &info.table_root).unwrap();
+    let ops = Arc::new(AtomicUsize::new(0));
+    let engine = PlanBasedEngine::new(None, Arc::new(CountingNoIo { ops: ops.clone() }));
+    let rebuilt = Snapshot::builder_for(&info.table_root)
+        .at_version(resp.version as u64)
+        .with_snapshot_hint(hint)
+        .build(&engine)
+        .unwrap();
+    (rebuilt, ops.load(Ordering::Relaxed))
+}
+
+fn assert_hint_rebuilds_to_direct(
+    resp: &proto::GetSnapshotResponse,
+    direct: &delta_kernel::SnapshotRef,
+) {
+    let (rebuilt, ops) = rebuild_from_response_hint(resp);
+    assert_eq!(ops, 0, "hint rebuild must perform zero engine IO");
+    assert_eq!(rebuilt.version(), direct.version(), "version");
+
+    let engine = local_engine();
+    let direct_info = delta_kernel_server::info::compute_snapshot_info(direct, &engine).unwrap();
+    let rebuilt_info = delta_kernel_server::info::compute_snapshot_info(&rebuilt, &engine).unwrap();
+    assert_eq!(rebuilt_info.protocol, direct_info.protocol, "protocol");
+    assert_eq!(rebuilt_info.metadata, direct_info.metadata, "metadata");
+    assert_eq!(
+        rebuilt_info.log_segment, direct_info.log_segment,
+        "log segment"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_snapshot_hint_is_opt_in_and_rebuilds_with_zero_io() {
+    let server = TestServer::start().await;
+    let mut c = server.client().await;
+
+    let fx = fixture("table-without-dv-small");
+    let no_hint = run(&mut c, request(&fx, 0, vec![]), Behavior::default())
+        .await
+        .ok()
+        .0;
+    assert!(no_hint.snapshot_hint.is_empty());
+    assert_eq!(no_hint.snapshot_hint_format, 0);
+
+    let mut exact = request(&fx, 0, vec![]);
+    exact.include_snapshot_hint = true;
+    let exact_resp = run(&mut c, exact, Behavior::default()).await.ok().0;
+    assert_hint_rebuilds_to_direct(&exact_resp, &local_snapshot(&fx, Some(0)));
+
+    let path_fx = fixture("basic_partitioned");
+    let mut latest = latest_request(&path_fx, 0, vec![]);
+    latest.include_snapshot_hint = true;
+    let latest_resp = run(&mut c, latest, Behavior::default()).await.ok().0;
+    assert_hint_rebuilds_to_direct(&latest_resp, &local_snapshot(&path_fx, None));
+
+    let cm = cm_fixture();
+    let v1 = cm_publish(&cm, 1);
+    let v2 = cm_publish(&cm, 2);
+    let mut catalog = catalog_request(&cm, 2, &[&v1, &v2], vec![]);
+    catalog.include_snapshot_hint = true;
+    let direct = local_catalog_snapshot(&cm, &catalog).unwrap();
+    let catalog_resp = run(&mut c, catalog, Behavior::default()).await.ok().0;
+    assert_hint_rebuilds_to_direct(&catalog_resp, &direct);
 }
 
 // ------------------------------------------------------------------------------------------------

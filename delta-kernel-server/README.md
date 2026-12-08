@@ -26,8 +26,8 @@ IO is hybrid (SPEC v9):
 - `--io-mode forward` restores the pre-v9 behavior (every op forwarded) for A/B runs.
 
 - Wire contract: [`proto/delta_kernel_server.proto`](proto/delta_kernel_server.proto) (SPEC v9 §5
-  plus the additive fields of the v6-v9 revisions, and SPEC v10 §10.1).
-- Kernel: the in-tree `kernel` crate at `4633926ff40ff39e5ba8bc690a965b4fb793c073`.
+  plus the additive fields of the v6-v14 revisions, and SPEC v10 §10.1).
+- Kernel: the in-tree `kernel` crate at `28eef3be25d503eb43f91f4904011c8256f648fb`.
 
 ## Build
 
@@ -48,12 +48,27 @@ The server builds kernel with the same feature set as DBR's `delta_kernel_ffi` b
 
 `delta-kernel-unity-catalog` is an ffi-crate feature, not a kernel feature. Its only effect on
 kernel is `internal-api`, so the server adds no dependency for it. It still appears in the
-advertised `kernel_features` list so the client's list compares equal.
+advertised `kernel_features` list for diagnostics and DBR compatibility.
 
-`ClientInfo.kernel_rev` must equal `4633926ff40ff39e5ba8bc690a965b4fb793c073`, and
-`ClientInfo.kernel_features` must equal the list above (order-insensitive). Otherwise the request
-fails with `VERSION_MISMATCH` before any op is issued. To change the expected rev, set
-`DELTA_KERNEL_SERVER_KERNEL_REV` at build time.
+`ClientInfo.kernel_rev` must equal `28eef3be25d503eb43f91f4904011c8256f648fb`. To change the
+expected rev, set `DELTA_KERNEL_SERVER_KERNEL_REV` at build time.
+
+`ClientInfo.kernel_features` is compared only on the semantic subset that can change the
+cross-engine snapshot or scan-plan contract. Extra non-semantic features and missing
+non-semantic features are accepted, so DBR and Reyden builds at the same `kernel_rev` can share
+one server and cache.
+
+| semantic feature | why it must match |
+|---|---|
+| `declarative-plans` | gates the scan-plan IR and proto contract returned by `GetScanPlan` and `prefetched_plans` |
+| `geo-type-in-dev` | gates geospatial schema, stats and plan-proto conversion behavior; without it a client can interpret geospatial snapshots or plans differently |
+
+Non-semantic examples include Arrow ABI selection (`arrow-60`), test helpers (`test-utils`),
+writer-only checks (`check-constraints-in-dev`, `checkpoint-protection`), FFI-only UC integration
+(`delta-kernel-unity-catalog`), `internal-api`, `default-engine-base`, and
+`adaptive-metadata-in-dev`. Runtime table-protocol checks still decide whether a particular table is
+supported by the client after it rebuilds a snapshot. A semantic mismatch fails with
+`VERSION_MISMATCH` and names the differing feature before any op is issued.
 
 ## Run
 
@@ -305,7 +320,7 @@ Never written to L2:
 
 `ResetCache` clears L1 only.
 
-**SnapshotHint finding (kernel `4633926`)**: `SnapshotHint` is `internal_api` and has no serde.
+**SnapshotHint finding (kernel `28eef3be`)**: `SnapshotHint` is `internal_api` and has no serde.
 - **Every component is reachable and rebuildable** under `internal-api`:
   - version, freshness, publication watermark;
   - the retained `LogSegmentFiles`, re-grouped by `SnapshotHint::try_new`;
@@ -317,6 +332,10 @@ Never written to L2:
 - **Encoding is verified:** `hint::encode` decodes its own output and compares every component
   (`PartialEq`). A hint that does not round-trip is not stored; the entry then holds info and
   plans only, and an L2 hit falls back to a build.
+- **Wire opt-in:** `GetSnapshotRequest.include_snapshot_hint` asks the server to include
+  `GetSnapshotResponse.snapshot_hint` and `snapshot_hint_format`. Without the flag the bytes are
+  absent. The hint contains log identity, protocol, metadata, checkpoint hint and CRC state only;
+  request auth, bearer tokens and storage credentials are never encoded.
 - **Result:** all fixtures below round-trip, and the rebuilt snapshots give equal `SnapshotInfo`,
   CRC state and normalized plans (`tests/v10.rs`), including `crc-full`'s inline `allFiles` and
   a log-compaction table.
@@ -523,6 +542,13 @@ recorded confirmation time. All of this completes before `bind`.
   `stop_at_first_non_versioned = true`). `_delta_log/_sidecars/` listings get no hint.
 - **Miss**: incremental `Snapshot::builder_from(newest cached older instance)` if there is one,
   otherwise a full build.
+- **Engine-neutral cache key**: `ClientInfo.engine_name` and `ClientInfo.dbr_version` are advisory
+  and never split L1 or L2. Engines that want to share entries must send the same
+  `TableRef.table_id` (or all send it empty, which falls back to the normalized location), the same
+  normalized `TableRef.location`, and the same target: exact `version`, path-based `latest`, or
+  catalog `max_catalog_version` plus the same canonical log tail `(version, location, size)`.
+  Exact-version callers that send `expected_log_segment` must send the same canonical segment to
+  hit the same instance. Plan entries additionally require identical `ScanPlanSpec` bytes.
 - **Coalescing**: builds coalesce on `(table_id, location, target version)`; plan generation
   coalesces on `(instance, ScanPlanSpec)`. Each waiting stream joins the job's op channel. If the
   driving stream dies, the in-flight op is re-sent to the next waiting stream. The job continues
@@ -676,5 +702,5 @@ The fixture (`KernelServerFixture`, modeled on `LiteRuntimeTestEnvFixture`) does
 6. On shutdown, or from `kill()` / `restart()`, it sends SIGTERM, then SIGKILL after a grace
    period.
 
-The client sends `ClientInfo{kernel_rev, kernel_features, op_deadline_ms}` on every request. It
-must set the gRPC max message size to 256 MiB on its side too.
+The client sends `ClientInfo{engine_name, dbr_version, kernel_rev, kernel_features,
+op_deadline_ms}` on every request. It must set the gRPC max message size to 256 MiB on its side too.

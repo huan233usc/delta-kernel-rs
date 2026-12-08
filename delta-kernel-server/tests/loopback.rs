@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
-use delta_kernel_server::cache::{CacheConfig, IoMode};
+use delta_kernel_server::cache::{CacheConfig, IoMode, KERNEL_FEATURES, SEMANTIC_KERNEL_FEATURES};
 use delta_kernel_server::errors::codes;
 use delta_kernel_server::normalize::normalize_plan_bytes;
 use delta_kernel_server::proto::error::Code;
@@ -867,20 +867,103 @@ async fn kernel_rev_or_feature_mismatch_is_version_mismatch() {
         "no op may be issued before the version check"
     );
 
+    let semantic_feature = SEMANTIC_KERNEL_FEATURES[0];
     let mut req = request(&fx, 0, default_specs());
     req.client
         .as_mut()
         .unwrap()
         .kernel_features
-        .retain(|f| f != "geo-type-in-dev");
+        .retain(|f| f != semantic_feature);
     let err = run(&mut c, req, Behavior::default()).await.err();
     assert_eq!(err.code, Code::VersionMismatch as i32);
-    assert!(err.message.contains("kernel_features"), "{}", err.message);
+    assert!(err.message.contains(semantic_feature), "{}", err.message);
+
+    let mut req = request(&fx, 0, default_specs());
+    req.client.as_mut().unwrap().kernel_features = reyden_kernel_features();
+    req.client.as_mut().unwrap().engine_name = "reyden".into();
+    req.client.as_mut().unwrap().dbr_version = "reyden-dev".into();
+    run(&mut c, req, Behavior::default()).await.ok();
 
     // Feature order does not matter.
     let mut req = request(&fx, 0, default_specs());
     req.client.as_mut().unwrap().kernel_features.reverse();
     run(&mut c, req, Behavior::default()).await.ok();
+}
+
+fn reyden_kernel_features() -> Vec<String> {
+    let mut features: Vec<String> = KERNEL_FEATURES
+        .iter()
+        .copied()
+        .filter(|f| *f != "adaptive-metadata-in-dev" && *f != "delta-kernel-unity-catalog")
+        .map(str::to_string)
+        .collect();
+    features.extend(
+        [
+            "arrow-60",
+            "test-utils",
+            "check-constraints-in-dev",
+            "checkpoint-protection",
+        ]
+        .into_iter()
+        .map(str::to_string),
+    );
+    features.sort();
+    features.dedup();
+    features
+}
+
+fn engine_request(
+    fx: &Fixture,
+    empty_table_id: bool,
+    engine_name: &str,
+    dbr_version: &str,
+    features: Vec<String>,
+) -> proto::GetSnapshotRequest {
+    let mut req = request(fx, 0, vec![]);
+    if empty_table_id {
+        req.table.as_mut().unwrap().table_id.clear();
+    }
+    let client = req.client.as_mut().unwrap();
+    client.engine_name = engine_name.into();
+    client.dbr_version = dbr_version.into();
+    client.kernel_features = features;
+    req
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cache_key_ignores_engine_name_and_dbr_version() {
+    for empty_table_id in [false, true] {
+        let fx = fixture("table-without-dv-small");
+        let server = TestServer::start().await;
+        let mut c = server.client().await;
+
+        let dbr = engine_request(
+            &fx,
+            empty_table_id,
+            "dbr",
+            "15.4.x-scala2.12",
+            KERNEL_FEATURES.iter().map(|s| s.to_string()).collect(),
+        );
+        let (first, _) = run(&mut c, dbr, Behavior::default()).await.ok();
+        assert_eq!(resolved(&first), ResolveKind::FullBuild);
+        assert_eq!(server.stats().await.builds_started, 1);
+
+        let reyden = engine_request(
+            &fx,
+            empty_table_id,
+            "reyden",
+            "reyden-0.1",
+            reyden_kernel_features(),
+        );
+        let (second, ops) = run(&mut c, reyden, Behavior::default()).await.ok();
+        assert_eq!(resolved(&second), ResolveKind::CacheHit);
+        assert!(ops.is_empty());
+        assert_eq!(
+            server.stats().await.builds_started,
+            1,
+            "engine identity and dbr_version must not split L1"
+        );
+    }
 }
 
 // ------------------------------------------------------------------------------------------------

@@ -57,10 +57,11 @@ use crate::timetravel::{self, TimeTravelQuery};
 /// Kernel revision this server is built from (SPEC §4). Overridable at build time.
 pub const KERNEL_REV: &str = match option_env!("DELTA_KERNEL_SERVER_KERNEL_REV") {
     Some(rev) => rev,
-    None => "4633926ff40ff39e5ba8bc690a965b4fb793c073",
+    None => "28eef3be25d503eb43f91f4904011c8256f648fb",
 };
 
-/// Kernel feature set this server is built with; must equal the DBR `delta_kernel_ffi` build.
+/// Kernel feature set this server is built with; advertised for diagnostics and compatibility
+/// checks.
 pub const KERNEL_FEATURES: &[&str] = &[
     "adaptive-metadata-in-dev",
     "declarative-plans",
@@ -69,6 +70,15 @@ pub const KERNEL_FEATURES: &[&str] = &[
     "geo-type-in-dev",
     "internal-api",
 ];
+
+/// Features whose presence changes the cross-engine snapshot or scan-plan semantics this server
+/// returns. Non-semantic differences such as Arrow ABI selection, test helpers, writer-only
+/// support, FFI-only features and internal API exposure do not split clients or cache entries.
+///
+/// `declarative-plans` gates the scan-plan IR and proto contract returned by GetScanPlan.
+/// `geo-type-in-dev` gates geospatial schema, stats and plan-proto conversion behavior, so a
+/// client built without it can interpret geospatial snapshots or plans differently.
+pub const SEMANTIC_KERNEL_FEATURES: &[&str] = &["declarative-plans", "geo-type-in-dev"];
 
 const DEFAULT_OP_DEADLINE: Duration = Duration::from_secs(60);
 /// Default `--l2-build-deadline-ms`.
@@ -1211,20 +1221,35 @@ impl Core {
                 ),
             ));
         }
-        let mut theirs: Vec<&str> = client.kernel_features.iter().map(String::as_str).collect();
-        theirs.sort_unstable();
-        theirs.dedup();
-        if theirs != KERNEL_FEATURES {
-            return Err(ServerError::new(
-                Code::VersionMismatch,
-                format!("kernel_features mismatch: client {theirs:?} server {KERNEL_FEATURES:?}"),
-            ));
+        for feature in SEMANTIC_KERNEL_FEATURES {
+            let client_has = client.kernel_features.iter().any(|f| f == feature);
+            let server_has = KERNEL_FEATURES.contains(feature);
+            if client_has != server_has {
+                return Err(ServerError::new(
+                    Code::VersionMismatch,
+                    format!(
+                        "semantic kernel feature mismatch for {feature}: client {client_has} \
+                         server {server_has}"
+                    ),
+                ));
+            }
         }
         Ok(if client.op_deadline_ms > 0 {
             Duration::from_millis(client.op_deadline_ms as u64)
         } else {
             DEFAULT_OP_DEADLINE
         })
+    }
+
+    fn snapshot_hint(
+        &self,
+        instance: &Instance,
+        location: &str,
+    ) -> Result<(Vec<u8>, u32), ServerError> {
+        let hint = crate::hint::encode(&instance.snapshot, location).map_err(|e| {
+            ServerError::new(Code::Unsupported, format!("snapshot_hint unavailable: {e}"))
+        })?;
+        Ok((hint, crate::hint::FORMAT))
     }
 
     /// `(cache key, normalized location, parsed URL)` of a request's table.
@@ -1363,6 +1388,12 @@ impl Core {
         // Plans grew the instance; re-apply the memory bound.
         self.l1.evict_global();
 
+        let (snapshot_hint, snapshot_hint_format) = if req.include_snapshot_hint {
+            self.snapshot_hint(&instance, &location)?
+        } else {
+            (Vec::new(), 0)
+        };
+
         Ok(proto::GetSnapshotResponse {
             version: instance.version(),
             info: Some(instance.info.clone()),
@@ -1371,6 +1402,8 @@ impl Core {
             kernel_rev: KERNEL_REV.to_string(),
             stats: Some(self.stats(port, started, resolve_us, plan_us)),
             r#ref: Some(self.snapshot_ref(&table, &instance)),
+            snapshot_hint,
+            snapshot_hint_format,
         })
     }
 

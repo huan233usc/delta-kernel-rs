@@ -329,6 +329,7 @@ pub fn client_info() -> proto::ClientInfo {
         kernel_rev: KERNEL_REV.into(),
         kernel_features: KERNEL_FEATURES.iter().map(|s| s.to_string()).collect(),
         op_deadline_ms: 30_000,
+        engine_name: "dbr".into(),
     }
 }
 
@@ -476,6 +477,7 @@ pub fn request(
         client: Some(client_info()),
         expected_log_segment: None,
         auth: None,
+        include_snapshot_hint: false,
     }
 }
 

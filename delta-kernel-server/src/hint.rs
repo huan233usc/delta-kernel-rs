@@ -1,6 +1,6 @@
 //! Serialized kernel [`SnapshotHint`] for the L2 store (SPEC v10.3).
 //!
-//! Kernel at `4633926` exposes `SnapshotHint` only under `internal-api` and without serde, but
+//! Kernel at `28eef3be` exposes `SnapshotHint` only under `internal-api` and without serde, but
 //! every part of it is reachable and rebuildable through public (internal-api) accessors:
 //!
 //! - version, freshness and publication watermark;
@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Bumped on any change to the encoding; a different format is treated as absent.
-const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
 struct HintWire {
@@ -67,7 +67,9 @@ enum FileStatsWire {
         table_size_bytes: i64,
         histogram: Option<FileSizeHistogram>,
     },
-    Indeterminate,
+    Indeterminate {
+        unsupported_operation: Option<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -155,7 +157,11 @@ fn crc_wire(crc: &Crc) -> Result<CrcWire, String> {
             table_size_bytes: s.table_size_bytes(),
             histogram: s.file_size_histogram().cloned(),
         },
-        FileStatsState::Indeterminate => FileStatsWire::Indeterminate,
+        FileStatsState::Indeterminate {
+            unsupported_operation,
+        } => FileStatsWire::Indeterminate {
+            unsupported_operation: unsupported_operation.clone(),
+        },
     };
     let all_files = crc
         .all_files()
@@ -277,7 +283,11 @@ fn crc_from_wire(w: CrcWire) -> Result<Crc, String> {
         } => FileStatsState::Complete(
             FileStats::try_new(num_files, table_size_bytes, histogram).map_err(e)?,
         ),
-        FileStatsWire::Indeterminate => FileStatsState::Indeterminate,
+        FileStatsWire::Indeterminate {
+            unsupported_operation,
+        } => FileStatsState::Indeterminate {
+            unsupported_operation,
+        },
     };
     let set_txns: HashMap<String, SetTransaction> = w.set_transactions.into_iter().collect();
     let dms: HashMap<String, DomainMetadata> = w.domain_metadata.into_iter().collect();
