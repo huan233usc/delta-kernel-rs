@@ -378,9 +378,11 @@ Never written to L2:
 - plan and snapshot cache hits/misses by `ClientInfo.engine_name`, plus cross-engine counters.
   Snapshot counters cover L1 hits, misses that start a build, and misses that join an in-flight
   build. Plan hits cover ready L1/L2 plans; a request that joins an in-flight plan compile counts
-  as a miss. Cross-engine counters increment only when the creator engine is known and different;
-  instances and plans loaded from L2 or preload have unknown creator engines today, so hits on
-  those entries do not count as cross-engine.
+  as a miss and increments `cross_engine_plan_joins` when the compiling request's engine is known
+  and different. `cross_engine_plan_hits` is only for real ready-plan cache hits. Cross-engine
+  counters increment only when the creator engine is known and different; instances and plans
+  loaded from L2 or preload have unknown creator engines today, so hits on those entries do not
+  count as cross-engine.
 
 Measured on the kernel fixtures (`snapshot_hints_round_trip_and_sizes`, `--nocapture`). Plans
 are `[JSON_ONLY, ALL_STRUCT]`:

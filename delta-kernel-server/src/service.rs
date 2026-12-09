@@ -311,6 +311,7 @@ impl DeltaKernelService for KernelService {
             plan_cache_hits_by_engine: cache.plan_hits_by_engine,
             plan_cache_misses_by_engine: cache.plan_misses_by_engine,
             cross_engine_plan_hits: cache.cross_engine_plan_hits,
+            cross_engine_plan_joins: cache.cross_engine_plan_joins,
             snapshot_cache_hits_by_engine: cache.snapshot_hits_by_engine,
             snapshot_cache_misses_by_engine: cache.snapshot_misses_by_engine,
             cross_engine_snapshot_hits: cache.cross_engine_snapshot_hits,

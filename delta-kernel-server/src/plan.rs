@@ -71,6 +71,7 @@ fn schema_has_timestamp_partition(schema: &StructType, partition_columns: &[Stri
 pub struct SchemaFacts {
     pub has_variant: bool,
     pub has_geometry: bool,
+    pub has_partition_columns: bool,
     pub has_timestamp_partition: bool,
 }
 
@@ -84,6 +85,7 @@ pub fn schema_facts_for_snapshot(info: &proto::SnapshotInfo) -> Result<SchemaFac
     Ok(SchemaFacts {
         has_variant: schema_contains_variant(&schema),
         has_geometry: schema_contains_geometry(&schema),
+        has_partition_columns: !metadata.partition_columns.is_empty(),
         has_timestamp_partition: schema_has_timestamp_partition(
             &schema,
             &metadata.partition_columns,
@@ -189,7 +191,9 @@ pub fn normalize_spec_with_facts(
         }
         Err(_) => {}
     }
-    if let Some(tz) = normalized.timestamp_timezone.as_deref() {
+    if facts.has_partition_columns
+        && let Some(tz) = normalized.timestamp_timezone.as_deref()
+    {
         validate_timestamp_timezone(tz)?;
     }
     if !facts.has_timestamp_partition {

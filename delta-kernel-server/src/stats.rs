@@ -61,6 +61,7 @@ pub struct CacheCounterSnapshot {
     pub plan_hits_by_engine: HashMap<String, i64>,
     pub plan_misses_by_engine: HashMap<String, i64>,
     pub cross_engine_plan_hits: i64,
+    pub cross_engine_plan_joins: i64,
     pub snapshot_hits_by_engine: HashMap<String, i64>,
     pub snapshot_misses_by_engine: HashMap<String, i64>,
     pub cross_engine_snapshot_hits: i64,
@@ -71,6 +72,7 @@ struct CacheCounters {
     plan_hits_by_engine: HashMap<String, i64>,
     plan_misses_by_engine: HashMap<String, i64>,
     cross_engine_plan_hits: i64,
+    cross_engine_plan_joins: i64,
     snapshot_hits_by_engine: HashMap<String, i64>,
     snapshot_misses_by_engine: HashMap<String, i64>,
     cross_engine_snapshot_hits: i64,
@@ -105,7 +107,7 @@ impl ServerCounters {
             .entry(engine_name(engine))
             .or_default() += 1;
         if !creator_engine.is_empty() && creator_engine != engine {
-            cache.cross_engine_plan_hits += 1;
+            cache.cross_engine_plan_joins += 1;
         }
     }
 
@@ -136,6 +138,7 @@ impl ServerCounters {
             plan_hits_by_engine: cache.plan_hits_by_engine.clone(),
             plan_misses_by_engine: cache.plan_misses_by_engine.clone(),
             cross_engine_plan_hits: cache.cross_engine_plan_hits,
+            cross_engine_plan_joins: cache.cross_engine_plan_joins,
             snapshot_hits_by_engine: cache.snapshot_hits_by_engine.clone(),
             snapshot_misses_by_engine: cache.snapshot_misses_by_engine.clone(),
             cross_engine_snapshot_hits: cache.cross_engine_snapshot_hits,

@@ -1247,20 +1247,41 @@ async fn invalid_timezone_on_non_timestamp_partition_is_per_plan_unsupported() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invalid_timezone_on_unpartitioned_table_is_dropped_and_compiles() {
+    let fx = fixture("table-without-dv-small");
+    let version = latest_version(&fx);
+    let bad_timezone = struct_extra_spec(vec![], false, false, Some("Not/AZone"));
+    let server = TestServer::start().await;
+    let mut c = server.client().await;
+    let (resp, _) = run(
+        &mut c,
+        request(&fx, version, vec![bad_timezone.clone()]),
+        Behavior::default(),
+    )
+    .await
+    .ok();
+    assert_eq!(
+        plan_rows(&resp.prefetched_plans[0]),
+        local_rows_for(&fx, version, &bad_timezone),
+        "unpartitioned tables never parse timestamp_timezone, so normalization should drop it"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn string_partition_timezone_normalizes_across_dbr_and_reyden_without_changing_rows() {
     let fx = fixture("basic_partitioned");
     let version = latest_version(&fx);
     let dbr_spec = struct_extra_spec(
-        vec![column_path(&["number"]), column_path(&["letter"])],
+        vec![column_path(&["number"]), column_path(&["a_float"])],
         false,
         false,
         Some("America/Los_Angeles"),
     );
     let reyden_spec = struct_extra_spec(
         vec![
-            column_path(&["letter"]),
             column_path(&["number"]),
-            column_path(&["letter"]),
+            column_path(&["a_float"]),
+            column_path(&["number"]),
         ],
         true,
         true,
@@ -1377,6 +1398,10 @@ async fn in_flight_plan_join_counts_as_cross_engine_miss() {
     assert_eq!(miss_delta("reyden"), 1);
     assert_eq!(
         after.cross_engine_plan_hits - before.cross_engine_plan_hits,
+        0
+    );
+    assert_eq!(
+        after.cross_engine_plan_joins - before.cross_engine_plan_joins,
         1
     );
 }

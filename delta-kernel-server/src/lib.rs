@@ -21,6 +21,7 @@ pub mod renewal;
 pub mod service;
 pub mod stats;
 pub mod store;
+#[doc(hidden)]
 pub mod test_fixtures;
 pub mod timetravel;
 

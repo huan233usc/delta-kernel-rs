@@ -280,6 +280,7 @@ message DebugStats {
   map<string, int64> snapshot_cache_hits_by_engine = 15;
   map<string, int64> snapshot_cache_misses_by_engine = 16;
   int64 cross_engine_snapshot_hits = 17;
+  int64 cross_engine_plan_joins = 18;
 }
 message ResetCacheRequest {} message ResetCacheResponse {}
 message FaultSpec {
