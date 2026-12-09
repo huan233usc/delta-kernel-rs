@@ -5,12 +5,8 @@
 //!
 //! ```bash
 //! CARGO_TARGET_DIR=/ephemeral/cargo-out/dks-server \
-//!   cargo +1.95.0 test -p delta-kernel-server-no-amt-decoder-test
+//!   cargo +1.95.0 test --manifest-path delta-kernel-server/no-amt-decoder-test/Cargo.toml
 //! ```
-//!
-//! Running it in the same cargo invocation as `delta-kernel-server` is an intentional negative
-//! check: the server crate enables AMT, Cargo unifies that feature for the shared kernel build,
-//! and `non_amt_kernel_rejects_adaptive_metadata_table_at_runtime` fails.
 
 #![cfg(test)]
 
@@ -31,17 +27,6 @@ use serde::Deserialize;
 use serde_json::Value;
 
 const FORMAT: u32 = 2;
-
-const REYDEN_KERNEL_FEATURES: &[&str] = &[
-    "default-engine-base",
-    "internal-api",
-    "arrow-60",
-    "test-utils",
-    "geo-type-in-dev",
-    "check-constraints-in-dev",
-    "checkpoint-protection",
-    "declarative-plans",
-];
 
 #[derive(Deserialize)]
 struct HintWire {
@@ -160,7 +145,6 @@ fn crc_from_wire(w: CrcWire) -> Result<Crc, String> {
         })
         .transpose()?;
 
-    #[cfg(not(kernel_adaptive_metadata_unified))]
     let crc = Crc::try_from_parts(
         w.version,
         w.metadata,
@@ -185,33 +169,6 @@ fn crc_from_wire(w: CrcWire) -> Result<Crc, String> {
             .map(DeletedRecordCountsHistogram::try_new)
             .transpose()
             .map_err(e)?,
-    );
-    #[cfg(kernel_adaptive_metadata_unified)]
-    let crc = Crc::try_from_parts(
-        w.version,
-        w.metadata,
-        w.protocol,
-        file_stats_state,
-        w.in_commit_timestamp,
-        if w.set_transactions_complete {
-            SetTransactionState::Complete(set_txns)
-        } else {
-            SetTransactionState::Partial(set_txns)
-        },
-        if w.domain_metadata_complete {
-            DomainMetadataState::Complete(dms)
-        } else {
-            DomainMetadataState::Partial(dms)
-        },
-        w.txn_id,
-        all_files,
-        w.num_deleted_records,
-        w.num_deletion_vectors,
-        w.deleted_record_counts
-            .map(DeletedRecordCountsHistogram::try_new)
-            .transpose()
-            .map_err(e)?,
-        None,
     );
     crc.map_err(e)
 }
@@ -349,9 +306,7 @@ fn non_amt_kernel_rejects_adaptive_metadata_table_at_runtime() {
         Err(e) => {
             let message = e.to_string();
             assert!(
-                message.contains("adaptiveMetadata")
-                    || message.contains("Unsupported")
-                    || message.contains("unsupported"),
+                message.contains("adaptiveMetadata-preview"),
                 "unexpected AMT rejection error: {message}"
             );
         }
@@ -359,23 +314,20 @@ fn non_amt_kernel_rejects_adaptive_metadata_table_at_runtime() {
 }
 
 #[test]
-fn non_amt_reyden_decoder_rebuilds_amt_built_server_hints_with_zero_io() {
-    assert_eq!(
-        REYDEN_KERNEL_FEATURES,
-        [
-            "default-engine-base",
-            "internal-api",
-            "arrow-60",
-            "test-utils",
-            "geo-type-in-dev",
-            "check-constraints-in-dev",
-            "checkpoint-protection",
-            "declarative-plans",
-        ]
-    );
-    assert!(!REYDEN_KERNEL_FEATURES.contains(&"adaptive-metadata-in-dev"));
-    assert!(!REYDEN_KERNEL_FEATURES.contains(&"delta-kernel-unity-catalog"));
+fn non_amt_kernel_accepts_same_protocol_without_adaptive_metadata() {
+    let table_root = include_str!(concat!(
+        env!("OUT_DIR"),
+        "/non_adaptive_metadata_table_root.txt"
+    ));
+    let engine = PlanBasedEngine::new(None, Arc::new(SyncPlanExecutor::default()));
+    Snapshot::builder_for(table_root)
+        .at_version(0)
+        .build(&engine)
+        .expect("same protocol without adaptiveMetadata-preview must build");
+}
 
+#[test]
+fn non_amt_reyden_decoder_rebuilds_amt_built_server_hints_with_zero_io() {
     assert_rebuilds_with_zero_io(Case {
         name: "crc-full",
         table_root: include_str!(concat!(env!("OUT_DIR"), "/crc_full_table_root.txt")),

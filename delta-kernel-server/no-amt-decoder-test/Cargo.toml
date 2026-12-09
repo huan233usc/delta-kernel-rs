@@ -6,6 +6,14 @@ rust-version.workspace = true
 publish = false
 build = "build.rs"
 
+[workspace]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+version = "0.30.1"
+rust-version = "1.95"
+
 [dependencies]
 delta_kernel = { path = "../../kernel", default-features = false, features = [
   "default-engine-base",

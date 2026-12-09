@@ -6,11 +6,6 @@ use delta_kernel::engine::sync::plan::SyncPlanExecutor;
 use delta_kernel::{FileMeta, LogPath, Snapshot};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("cargo:rustc-check-cfg=cfg(kernel_adaptive_metadata_unified)");
-    if cargo_invocation_unifies_server_kernel() {
-        println!("cargo:rustc-cfg=kernel_adaptive_metadata_unified");
-    }
-
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
     let out = PathBuf::from(std::env::var("OUT_DIR")?);
     let engine = PlanBasedEngine::new(None, Arc::new(SyncPlanExecutor::default()));
@@ -46,58 +41,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::write(out.join("catalog_managed_v2_server_hint.bin"), catalog_hint)?;
     std::fs::write(out.join("catalog_managed_table_root.txt"), catalog_root_url)?;
 
-    let adaptive_root = write_adaptive_metadata_table(&out)?;
+    let adaptive_root = write_protocol_table(&out, "adaptive_metadata_table", true)?;
     std::fs::write(
         out.join("adaptive_metadata_table_root.txt"),
         table_root_url(&adaptive_root)?,
     )?;
+    let non_adaptive_root = write_protocol_table(&out, "non_adaptive_metadata_table", false)?;
+    std::fs::write(
+        out.join("non_adaptive_metadata_table_root.txt"),
+        table_root_url(&non_adaptive_root)?,
+    )?;
     Ok(())
-}
-
-fn cargo_invocation_unifies_server_kernel() -> bool {
-    std::env::consts::OS == "linux"
-        && ancestor_cmdlines().iter().any(|args| {
-            args.iter()
-                .any(|arg| arg == "--workspace" || arg == "--all")
-                || args.windows(2).any(|w| {
-                    matches!(w[0].as_str(), "-p" | "--package") && w[1] == "delta-kernel-server"
-                })
-                || args.iter().any(|arg| {
-                    matches!(
-                        arg.as_str(),
-                        "-p=delta-kernel-server" | "--package=delta-kernel-server"
-                    )
-                })
-        })
-}
-
-fn ancestor_cmdlines() -> Vec<Vec<String>> {
-    let mut out = Vec::new();
-    let mut pid = std::process::id();
-    for _ in 0..12 {
-        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        if !cmdline.is_empty() {
-            out.push(
-                cmdline
-                    .split(|b| *b == 0)
-                    .filter(|part| !part.is_empty())
-                    .map(|part| String::from_utf8_lossy(part).into_owned())
-                    .collect(),
-            );
-        }
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-        let Some(ppid) = status.lines().find_map(|line| {
-            line.strip_prefix("PPid:")
-                .and_then(|value| value.trim().parse::<u32>().ok())
-        }) else {
-            break;
-        };
-        if ppid == 0 || ppid == pid {
-            break;
-        }
-        pid = ppid;
-    }
-    out
 }
 
 fn encode_path_fixture(
@@ -171,20 +125,31 @@ fn write_catalog_managed_table(
     Ok(root.canonicalize()?)
 }
 
-fn write_adaptive_metadata_table(
+fn write_protocol_table(
     out: &std::path::Path,
+    name: &str,
+    adaptive_metadata: bool,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let root = out.join("adaptive_metadata_table");
+    let root = out.join(name);
     let log = root.join("_delta_log");
     std::fs::create_dir_all(&log)?;
     let schema = r#"{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{\"delta.columnMapping.id\":1,\"delta.columnMapping.physicalName\":\"col-id\"}}]}"#;
+    let reader_features = if adaptive_metadata {
+        r#""adaptiveMetadata-preview","columnMapping","deletionVectors""#
+    } else {
+        r#""columnMapping","deletionVectors""#
+    };
+    let writer_features = if adaptive_metadata {
+        r#""adaptiveMetadata-preview","columnMapping","deletionVectors","rowTracking","domainMetadata","inCommitTimestamp""#
+    } else {
+        r#""columnMapping","deletionVectors","rowTracking","domainMetadata","inCommitTimestamp""#
+    };
     let commit = format!(
         "{{\"commitInfo\":{{\"timestamp\":1700000000000,\"inCommitTimestamp\":1700000000000,\
          \"operation\":\"CREATE TABLE\",\"txnId\":\"amt-0\"}}}}\n\
          {{\"protocol\":{{\"minReaderVersion\":3,\"minWriterVersion\":7,\
-         \"readerFeatures\":[\"adaptiveMetadata-preview\",\"columnMapping\",\"deletionVectors\"],\
-         \"writerFeatures\":[\"adaptiveMetadata-preview\",\"columnMapping\",\"deletionVectors\",\
-         \"rowTracking\",\"domainMetadata\",\"inCommitTimestamp\"]}}}}\n\
+         \"readerFeatures\":[{reader_features}],\
+         \"writerFeatures\":[{writer_features}]}}}}\n\
          {{\"metaData\":{{\"id\":\"adaptive-metadata-table\",\"format\":{{\"provider\":\"parquet\",\
          \"options\":{{}}}},\"schemaString\":\"{schema}\",\"partitionColumns\":[],\
          \"configuration\":{{\"delta.columnMapping.mode\":\"id\",\
