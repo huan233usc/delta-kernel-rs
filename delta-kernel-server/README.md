@@ -36,7 +36,7 @@ generate code from protos. Keep cargo output off `/home`:
 
 ```bash
 export CARGO_TARGET_DIR=/ephemeral/cargo-out/dks-server
-cargo +1.95.0 build -p delta-kernel-server --release
+cargo +1.95.0 build --locked --manifest-path delta-kernel-server/Cargo.toml --release
 # binary: $CARGO_TARGET_DIR/release/delta-kernel-server
 ```
 
@@ -364,18 +364,23 @@ Never written to L2:
   CRC state and normalized plans (`tests/v10.rs`), including `crc-full`'s inline `allFiles` and
   a log-compaction table.
 - **No-AMT decoder regression:** run
-  `CARGO_TARGET_DIR=/ephemeral/cargo-out/dks-server cargo +1.95.0 test --manifest-path delta-kernel-server/no-amt-decoder-test/Cargo.toml`
-  by itself. The crate is excluded from the root workspace and has its own workspace metadata, so
-  root `cargo test` / `cargo clippy --all-features` cannot unify the server's
-  `adaptive-metadata-in-dev` feature into its no-AMT kernel build. Its runtime guard still checks
-  that an `adaptiveMetadata-preview` table fails, and a positive control with the same protocol
-  minus `adaptiveMetadata-preview` builds.
+  `CARGO_TARGET_DIR=/ephemeral/cargo-out/dks-server cargo +1.95.0 test --locked --manifest-path delta-kernel-server/no-amt-decoder-test/Cargo.toml`
+  by itself. The decoder crate and `delta-kernel-server` are excluded from the root workspace and
+  each has its own workspace metadata, so root `cargo test` / `cargo clippy --all-features` cannot
+  unify the server's `adaptive-metadata-in-dev` feature into the no-AMT kernel build. Its runtime
+  guard still checks that an `adaptiveMetadata-preview` table fails, and a positive control with
+  the same protocol minus `adaptiveMetadata-preview` builds.
 
 `DebugStats` (test hooks):
 - `l1_entries`, `l1_bytes` (estimated: snapshot heap + `SnapshotInfo` + plans);
 - `l2_hits` / `l2_misses` (L2 snapshot lookups after an L1 miss);
 - `entry_bytes` (`seg_id` → bytes);
-- plan and snapshot cache hits/misses by `ClientInfo.engine_name`, plus cross-engine hit counters.
+- plan and snapshot cache hits/misses by `ClientInfo.engine_name`, plus cross-engine counters.
+  Snapshot counters cover L1 hits, misses that start a build, and misses that join an in-flight
+  build. Plan hits cover ready L1/L2 plans; a request that joins an in-flight plan compile counts
+  as a miss. Cross-engine counters increment only when the creator engine is known and different;
+  instances and plans loaded from L2 or preload have unknown creator engines today, so hits on
+  those entries do not count as cross-engine.
 
 Measured on the kernel fixtures (`snapshot_hints_round_trip_and_sizes`, `--nocapture`). Plans
 are `[JSON_ONLY, ALL_STRUCT]`:
@@ -585,14 +590,17 @@ recorded confirmation time. All of this completes before `bind`.
 - **ScanPlanSpec normalization**: before both the plan cache key and plan compilation, the server
   canonicalizes a spec against the resolved snapshot: `extra_indexed_columns` and
   `requested_columns` are sorted and de-duplicated; ignored column lists are cleared for the chosen
-  stats kind; `variant_min_max` is cleared when the schema has no VARIANT column, including nested
-  containers; `geometry_min_max` is cleared when the schema has no GEOMETRY/GEOGRAPHY column; and
-  `timestamp_timezone` is dropped unless a partition column is TIMESTAMP. This lets DBR-shaped
-  requests with a session timezone and Reyden-shaped requests with variant/geometry flags share one
-  plan key on ordinary tables, while VARIANT tables, GEOMETRY/GEOGRAPHY tables and TIMESTAMP
-  partition tables still diverge where those options can affect the plan. Kernel
-  `28eef3be` cannot build declarative metadata plans with `timestamp_timezone` on TIMESTAMP
-  partitions; those requests keep distinct keys and return per-plan `UNSUPPORTED`.
+  stats kind; for struct stats kinds only, `variant_min_max` is cleared when the schema has no
+  VARIANT column, including nested containers, and `geometry_min_max` is cleared when the schema
+  has no GEOMETRY/GEOGRAPHY column; and `timestamp_timezone` is validated before it is dropped
+  unless a partition column is TIMESTAMP. JSON stats keep variant/geometry flags so kernel
+  validation still rejects unsupported combinations. This lets DBR-shaped requests with a valid
+  session timezone and Reyden-shaped requests with variant/geometry flags share one plan key on
+  ordinary struct-stats tables, while JSON-only requests, VARIANT tables, GEOMETRY/GEOGRAPHY tables
+  and TIMESTAMP partition tables still diverge or return `UNSUPPORTED` where those options can
+  affect validity or the plan. Kernel `28eef3be` cannot build declarative metadata plans with
+  `timestamp_timezone` on TIMESTAMP partitions; those requests keep distinct keys and return
+  per-plan `UNSUPPORTED`.
 - **Coalescing**: builds coalesce on `(table_id, location, target version)`; plan generation
   coalesces on `(instance, normalized ScanPlanSpec)`. Each waiting stream joins the job's op
   channel. If the driving stream dies, the in-flight op is re-sent to the next waiting stream. The
@@ -615,9 +623,13 @@ recorded confirmation time. All of this completes before `bind`.
 
 ```bash
 export CARGO_TARGET_DIR=/ephemeral/cargo-out/dks-server
-DKS_REQUIRE_REDIS_TESTS=1 cargo +1.95.0 test -p delta-kernel-server   # needs docker
-cargo +1.95.0 clippy -p delta-kernel-server --all-targets -- -D warnings
-cargo +nightly fmt -- --check   # the repo's rustfmt.toml uses nightly-only options
+DKS_REQUIRE_REDIS_TESTS=1 cargo +1.95.0 test --locked --manifest-path delta-kernel-server/Cargo.toml   # needs docker
+cargo +1.95.0 clippy --locked --manifest-path delta-kernel-server/Cargo.toml --all-targets -- -D warnings
+cargo +nightly fmt --manifest-path delta-kernel-server/Cargo.toml -- --check
+
+# Root workspace gates still run from the repository root; the server is intentionally excluded.
+cargo +1.95.0 clippy --all-targets
+cargo +1.95.0 clippy --locked --benches --tests --all-features
 ```
 
 `tests/local_io.rs` covers SPEC v9: cold-build op split (forwarded = QueryPlan ops only), local

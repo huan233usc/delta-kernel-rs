@@ -133,30 +133,8 @@ fn write_protocol_table(
     let root = out.join(name);
     let log = root.join("_delta_log");
     std::fs::create_dir_all(&log)?;
-    let schema = r#"{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{\"delta.columnMapping.id\":1,\"delta.columnMapping.physicalName\":\"col-id\"}}]}"#;
-    let reader_features = if adaptive_metadata {
-        r#""adaptiveMetadata-preview","columnMapping","deletionVectors""#
-    } else {
-        r#""columnMapping","deletionVectors""#
-    };
-    let writer_features = if adaptive_metadata {
-        r#""adaptiveMetadata-preview","columnMapping","deletionVectors","rowTracking","domainMetadata","inCommitTimestamp""#
-    } else {
-        r#""columnMapping","deletionVectors","rowTracking","domainMetadata","inCommitTimestamp""#
-    };
-    let commit = format!(
-        "{{\"commitInfo\":{{\"timestamp\":1700000000000,\"inCommitTimestamp\":1700000000000,\
-         \"operation\":\"CREATE TABLE\",\"txnId\":\"amt-0\"}}}}\n\
-         {{\"protocol\":{{\"minReaderVersion\":3,\"minWriterVersion\":7,\
-         \"readerFeatures\":[{reader_features}],\
-         \"writerFeatures\":[{writer_features}]}}}}\n\
-         {{\"metaData\":{{\"id\":\"adaptive-metadata-table\",\"format\":{{\"provider\":\"parquet\",\
-         \"options\":{{}}}},\"schemaString\":\"{schema}\",\"partitionColumns\":[],\
-         \"configuration\":{{\"delta.columnMapping.mode\":\"id\",\
-         \"delta.columnMapping.maxColumnId\":\"1\",\"delta.enableDeletionVectors\":\"true\",\
-         \"delta.enableRowTracking\":\"true\",\"delta.enableInCommitTimestamps\":\"true\"}},\
-         \"createdTime\":1700000000000}}}}\n"
-    );
+    let commit =
+        delta_kernel_server::test_fixtures::adaptive_metadata_protocol_commit(adaptive_metadata);
     std::fs::write(log.join("00000000000000000000.json"), commit)?;
     Ok(root.canonicalize()?)
 }

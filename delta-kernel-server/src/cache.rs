@@ -44,7 +44,10 @@ use crate::info::{
     SegmentId, compute_snapshot_info, has_staged_commits, log_segment_info, segment_id,
 };
 use crate::local_io::{LocalIo, LocalIoPool};
-use crate::plan::{PlanOutcome, generate_plan, normalize_spec_for_snapshot, spec_key};
+use crate::plan::{
+    PlanOutcome, SchemaFacts, generate_plan, normalize_spec_with_facts, schema_facts_for_snapshot,
+    spec_key, unsupported_plan_result,
+};
 use crate::proto::error::Code;
 use crate::proto::{self, version_spec};
 use crate::renewal::{DEFAULT_RENEWAL_QUEUE_CAPACITY, Enqueued, Renewal, RenewalQueue};
@@ -308,6 +311,8 @@ pub struct Instance {
     /// snapshot. `None` is memoized too so repeated GetSnapshot/GetScanPlan calls do not clone the
     /// log segment and CRC through `Snapshot::to_snapshot_hint`.
     adaptive_metadata_reason: OnceLock<Option<String>>,
+    /// Snapshot schema facts used to canonicalize scan-plan specs.
+    schema_facts: OnceLock<Result<SchemaFacts, String>>,
 }
 
 enum PlanSlot {
@@ -315,7 +320,10 @@ enum PlanSlot {
         result: proto::ScanPlanResult,
         creator_engine: String,
     },
-    InFlight(Arc<Job<proto::ScanPlanResult>>),
+    InFlight {
+        job: Arc<Job<proto::ScanPlanResult>>,
+        creator_engine: String,
+    },
 }
 
 impl Instance {
@@ -351,11 +359,19 @@ impl Instance {
             cached: AtomicBool::new(false),
             snapshot_hint: OnceLock::new(),
             adaptive_metadata_reason: OnceLock::new(),
+            schema_facts: OnceLock::new(),
         };
         if let Some(hint) = snapshot_hint {
             let _ = this.snapshot_hint.set(hint);
         }
         this
+    }
+
+    fn schema_facts(&self) -> Result<&SchemaFacts, String> {
+        self.schema_facts
+            .get_or_init(|| schema_facts_for_snapshot(&self.info))
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
     /// Whether the client's expected segment names the same files as this instance's.
@@ -373,7 +389,7 @@ impl Instance {
             .values()
             .map(|slot| match slot {
                 PlanSlot::Ready { result, .. } => prost::Message::encoded_len(result),
-                PlanSlot::InFlight(_) => 0,
+                PlanSlot::InFlight { .. } => 0,
             })
             .sum();
         self.snapshot.estimated_owned_heap_size_bytes()
@@ -1798,6 +1814,7 @@ impl Core {
     }
 
     /// L1 lookup or join/start a build, and wait for it.
+    #[allow(clippy::too_many_arguments)]
     async fn resolve_instance(
         self: &Arc<Self>,
         key: &TableKey,
@@ -1825,6 +1842,7 @@ impl Core {
     }
 
     /// L1 lookup or join/start a build. Never blocks on IO.
+    #[allow(clippy::too_many_arguments)]
     fn resolve(
         self: &Arc<Self>,
         key: &TableKey,
@@ -2575,8 +2593,20 @@ impl Core {
         port: &Arc<StreamPort>,
         io: &IoSource,
     ) -> Result<proto::ScanPlanResult, ServerError> {
-        let spec =
-            normalize_spec_for_snapshot(spec, &instance.info).map_err(ServerError::internal)?;
+        let facts = match instance.schema_facts() {
+            Ok(facts) => facts,
+            Err(message) => {
+                self.counters.record_plan_miss(engine_name);
+                return Ok(unsupported_plan_result(message, None));
+            }
+        };
+        let spec = match normalize_spec_with_facts(spec, facts) {
+            Ok(spec) => spec,
+            Err(message) => {
+                self.counters.record_plan_miss(engine_name);
+                return Ok(unsupported_plan_result(message, None));
+            }
+        };
         let key = spec_hash(&spec);
         let job = {
             let mut plans = instance.plans.lock().unwrap();
@@ -2590,7 +2620,12 @@ impl Core {
                     r.cache_hit = true;
                     return Ok(r);
                 }
-                Some(PlanSlot::InFlight(job)) => {
+                Some(PlanSlot::InFlight {
+                    job,
+                    creator_engine,
+                }) => {
+                    self.counters
+                        .record_plan_coalesced_miss(engine_name, creator_engine);
                     job.channel.join(port.clone());
                     job.clone()
                 }
@@ -2602,7 +2637,13 @@ impl Core {
                         self.faults.clone(),
                     );
                     let job = Job::new(channel);
-                    plans.insert(key.clone(), PlanSlot::InFlight(job.clone()));
+                    plans.insert(
+                        key.clone(),
+                        PlanSlot::InFlight {
+                            job: job.clone(),
+                            creator_engine: engine_name.to_string(),
+                        },
+                    );
                     self.spawn_plan(
                         job.clone(),
                         instance.clone(),

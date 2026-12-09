@@ -98,6 +98,17 @@ impl ServerCounters {
             .or_default() += 1;
     }
 
+    pub fn record_plan_coalesced_miss(&self, engine: &str, creator_engine: &str) {
+        let mut cache = self.cache.lock().unwrap();
+        *cache
+            .plan_misses_by_engine
+            .entry(engine_name(engine))
+            .or_default() += 1;
+        if !creator_engine.is_empty() && creator_engine != engine {
+            cache.cross_engine_plan_hits += 1;
+        }
+    }
+
     pub fn record_snapshot_hit(&self, engine: &str, creator_engine: &str) {
         let mut cache = self.cache.lock().unwrap();
         *cache

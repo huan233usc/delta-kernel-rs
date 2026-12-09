@@ -1105,6 +1105,7 @@ version = "0.30.1"
 dependencies = [
  "async-trait",
  "bytes",
+ "chrono-tz",
  "clap",
  "delta_kernel",
  "delta_kernel_default_engine",

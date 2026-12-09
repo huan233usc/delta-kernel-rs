@@ -28,8 +28,6 @@ fn data_type_contains_variant(data_type: &DataType) -> bool {
         DataType::Map(m) => {
             data_type_contains_variant(m.key_type()) || data_type_contains_variant(m.value_type())
         }
-        #[cfg(feature = "udt-in-dev")]
-        DataType::UserDefined(udt) => data_type_contains_variant(udt.sql_type()),
         DataType::Primitive(_) => false,
     }
 }
@@ -48,8 +46,6 @@ fn data_type_contains_geometry(data_type: &DataType) -> bool {
         DataType::Map(m) => {
             data_type_contains_geometry(m.key_type()) || data_type_contains_geometry(m.value_type())
         }
-        #[cfg(feature = "udt-in-dev")]
-        DataType::UserDefined(udt) => data_type_contains_geometry(udt.sql_type()),
         DataType::Primitive(_) | DataType::Variant(_) => false,
     }
 }
@@ -71,35 +67,103 @@ fn schema_has_timestamp_partition(schema: &StructType, partition_columns: &[Stri
     })
 }
 
-/// Snapshot-aware canonical form of a scan spec. This form drives both cache keys and plan
-/// compilation, so equal keys imply equal compiled plans for the same snapshot.
-pub fn normalize_spec_for_snapshot(
-    spec: &proto::ScanPlanSpec,
-    info: &proto::SnapshotInfo,
-) -> Result<proto::ScanPlanSpec, String> {
+#[derive(Clone, Debug)]
+pub struct SchemaFacts {
+    pub has_variant: bool,
+    pub has_geometry: bool,
+    pub has_timestamp_partition: bool,
+}
+
+pub fn schema_facts_for_snapshot(info: &proto::SnapshotInfo) -> Result<SchemaFacts, String> {
     let metadata = info
         .metadata
         .as_ref()
         .ok_or_else(|| "SnapshotInfo.metadata is required to normalize ScanPlanSpec".to_string())?;
     let schema: StructType = serde_json::from_str(&metadata.schema_string)
         .map_err(|e| format!("parse SnapshotInfo.metadata.schema_string: {e}"))?;
-    let has_variant = schema_contains_variant(&schema);
-    let has_geometry = schema_contains_geometry(&schema);
-    let has_timestamp_partition =
-        schema_has_timestamp_partition(&schema, &metadata.partition_columns);
+    Ok(SchemaFacts {
+        has_variant: schema_contains_variant(&schema),
+        has_geometry: schema_contains_geometry(&schema),
+        has_timestamp_partition: schema_has_timestamp_partition(
+            &schema,
+            &metadata.partition_columns,
+        ),
+    })
+}
 
+fn validate_timestamp_timezone(value: &str) -> Result<(), String> {
+    if value == "Z" {
+        return Ok(());
+    }
+    let valid = if value.starts_with(['+', '-']) {
+        valid_normalized_fixed_offset(value)
+    } else {
+        value.parse::<chrono_tz::Tz>().is_ok()
+    };
+    valid
+        .then_some(())
+        .ok_or_else(|| format!("Invalid timestamp timezone: {value}"))
+}
+
+fn valid_normalized_fixed_offset(value: &str) -> bool {
+    let Some(sign) = value.as_bytes().first() else {
+        return false;
+    };
+    if !matches!(sign, b'+' | b'-') {
+        return false;
+    }
+    let Some(rest) = value.get(1..) else {
+        return false;
+    };
+    let mut components = rest.split(':');
+    let Some(hours) = components.next().and_then(parse_two_digits) else {
+        return false;
+    };
+    let Some(minutes) = components.next().and_then(parse_two_digits) else {
+        return false;
+    };
+    let seconds = match components.next() {
+        Some(component) => match parse_two_digits(component) {
+            Some(seconds) => seconds,
+            None => return false,
+        },
+        None => 0,
+    };
+    components.next().is_none()
+        && hours <= 18
+        && minutes <= 59
+        && seconds <= 59
+        && (hours != 18 || (minutes == 0 && seconds == 0))
+}
+
+fn parse_two_digits(value: &str) -> Option<i32> {
+    let [tens, ones] = value.as_bytes() else {
+        return None;
+    };
+    (tens.is_ascii_digit() && ones.is_ascii_digit())
+        .then(|| i32::from(*tens - b'0') * 10 + i32::from(*ones - b'0'))
+}
+
+/// Snapshot-aware canonical form of a scan spec. This form drives both cache keys and plan
+/// compilation, so equal keys imply equal compiled plans for the same snapshot.
+pub fn normalize_spec_for_snapshot(
+    spec: &proto::ScanPlanSpec,
+    info: &proto::SnapshotInfo,
+) -> Result<proto::ScanPlanSpec, String> {
+    let facts = schema_facts_for_snapshot(info)?;
+    normalize_spec_with_facts(spec, &facts)
+}
+
+pub fn normalize_spec_with_facts(
+    spec: &proto::ScanPlanSpec,
+    facts: &SchemaFacts,
+) -> Result<proto::ScanPlanSpec, String> {
     let mut normalized = spec.clone();
     let stats = normalized
         .stats
         .get_or_insert_with(proto::StatsOptions::default);
     sorted_unique_columns(&mut stats.extra_indexed_columns);
     sorted_unique_columns(&mut stats.requested_columns);
-    if !has_variant {
-        stats.variant_min_max = false;
-    }
-    if !has_geometry {
-        stats.geometry_min_max = false;
-    }
     match stats_options::Kind::try_from(stats.kind) {
         Ok(stats_options::Kind::JsonOnly) => {
             stats.extra_indexed_columns.clear();
@@ -107,16 +171,46 @@ pub fn normalize_spec_for_snapshot(
         }
         Ok(stats_options::Kind::AllStructWithExtraIndexed) => {
             stats.requested_columns.clear();
+            if !facts.has_variant {
+                stats.variant_min_max = false;
+            }
+            if !facts.has_geometry {
+                stats.geometry_min_max = false;
+            }
         }
         Ok(stats_options::Kind::StructColumns) => {
             stats.extra_indexed_columns.clear();
+            if !facts.has_variant {
+                stats.variant_min_max = false;
+            }
+            if !facts.has_geometry {
+                stats.geometry_min_max = false;
+            }
         }
         Err(_) => {}
     }
-    if !has_timestamp_partition {
+    if let Some(tz) = normalized.timestamp_timezone.as_deref() {
+        validate_timestamp_timezone(tz)?;
+    }
+    if !facts.has_timestamp_partition {
         normalized.timestamp_timezone = None;
     }
     Ok(normalized)
+}
+
+pub fn unsupported_plan_result(
+    message: String,
+    kernel_error: Option<proto::KernelError>,
+) -> proto::ScanPlanResult {
+    proto::ScanPlanResult {
+        result: Some(scan_plan_result::Result::Unsupported(proto::Error {
+            code: proto::error::Code::Unsupported as i32,
+            message,
+            retryable: false,
+            kernel_error,
+        })),
+        cache_hit: false,
+    }
 }
 
 /// Kernel scan options for a spec.
@@ -180,20 +274,9 @@ pub fn generate_plan(
     spec: &proto::ScanPlanSpec,
     engine: &dyn Engine,
 ) -> PlanOutcome {
-    let unsupported = |message: String, kernel_error: Option<proto::KernelError>| {
-        PlanOutcome::Result(proto::ScanPlanResult {
-            result: Some(scan_plan_result::Result::Unsupported(proto::Error {
-                code: proto::error::Code::Unsupported as i32,
-                message,
-                retryable: false,
-                kernel_error,
-            })),
-            cache_hit: false,
-        })
-    };
     let (stats, partition) = match scan_options(spec) {
         Ok(opts) => opts,
-        Err(message) => return unsupported(message, None),
+        Err(message) => return PlanOutcome::Result(unsupported_plan_result(message, None)),
     };
     let result = snapshot
         .clone()
@@ -213,10 +296,12 @@ pub fn generate_plan(
             result: Some(scan_plan_result::Result::Empty(proto::StaticallyEmpty {})),
             cache_hit: false,
         }),
-        Err(e) if matches!(root_kernel_error(&e), KernelError::Unsupported(_)) => unsupported(
-            e.to_string(),
-            Some(to_wire_kernel_error(root_kernel_error(&e))),
-        ),
+        Err(e) if matches!(root_kernel_error(&e), KernelError::Unsupported(_)) => {
+            PlanOutcome::Result(unsupported_plan_result(
+                e.to_string(),
+                Some(to_wire_kernel_error(root_kernel_error(&e))),
+            ))
+        }
         Err(e) => PlanOutcome::Failed(e),
     }
 }

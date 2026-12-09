@@ -1,3 +1,14 @@
+[workspace]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+homepage = "https://delta.io"
+license = "Apache-2.0"
+repository = "https://github.com/delta-io/delta-kernel-rs"
+rust-version = "1.95"
+version = "0.30.1"
+
 [package]
 name = "delta-kernel-server"
 description = "POC: long-running gRPC service that builds delta_kernel snapshots and metadata scan plans while the client performs all storage IO."
@@ -37,6 +48,7 @@ futures = "0.3"
 zstd = "0.13"
 serde = { version = "1", features = ["derive"] }
 bytes = "1.10"
+chrono-tz = "0.10.4"
 # v9 hybrid IO: FileListing / ReadBytes / HeadFile / ParquetFooter run on the server through the
 # default engine's object_store handlers.
 delta_kernel_default_engine = { path = "../default-engine", default-features = false, features = ["arrow-60", "rustls"] }
@@ -59,9 +71,6 @@ url = "2"
 [build-dependencies]
 prost-build = "0.13"
 tonic-build = "0.12"
-
-[features]
-udt-in-dev = ["delta_kernel/udt-in-dev"]
 
 [dev-dependencies]
 # `test-utils` exposes the in-process `SyncPlanExecutor` the loopback test client runs ops with.

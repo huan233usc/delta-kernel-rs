@@ -991,7 +991,33 @@ fn struct_columns_spec(columns: Vec<proto::ColumnPath>) -> proto::ScanPlanSpec {
     )
 }
 
+fn json_flags_spec(
+    variant_min_max: bool,
+    geometry_min_max: bool,
+    timestamp_timezone: Option<&str>,
+) -> proto::ScanPlanSpec {
+    stats_spec(
+        stats_options::Kind::JsonOnly,
+        vec![],
+        vec![],
+        variant_min_max,
+        geometry_min_max,
+        timestamp_timezone,
+    )
+}
+
 fn set_client_engine(req: &mut proto::GetSnapshotRequest, engine: &str, features: Vec<String>) {
+    let client = req.client.as_mut().unwrap();
+    client.engine_name = engine.into();
+    client.dbr_version = format!("{engine}-test");
+    client.kernel_features = features;
+}
+
+fn set_plan_client_engine(
+    req: &mut proto::GetScanPlanRequest,
+    engine: &str,
+    features: Vec<String>,
+) {
     let client = req.client.as_mut().unwrap();
     client.engine_name = engine.into();
     client.dbr_version = format!("{engine}-test");
@@ -1158,6 +1184,201 @@ async fn normalized_specs_share_plan_cache_across_dbr_and_reyden() {
     assert_eq!(stats.cross_engine_plan_hits, 1);
     assert_eq!(stats.snapshot_cache_hits_by_engine["reyden"], 1);
     assert_eq!(stats.cross_engine_snapshot_hits, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn json_only_variant_min_max_remains_unsupported_on_non_variant_table() {
+    let fx = fixture("table-without-dv-small");
+    let version = latest_version(&fx);
+    let spec = json_flags_spec(true, false, None);
+    let local_err = match local_plan(&local_snapshot(&fx, Some(version)), &spec) {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("unnormalized JSON_ONLY + variant min/max should be unsupported"),
+    };
+    let server = TestServer::start().await;
+    let mut c = server.client().await;
+    let (resp, _) = run(
+        &mut c,
+        request(&fx, version, vec![spec]),
+        Behavior::default(),
+    )
+    .await
+    .ok();
+    assert_eq!(
+        unsupported_message(&resp.prefetched_plans[0]),
+        local_err,
+        "normalization must not clear JSON_ONLY variant_min_max before kernel validation"
+    );
+    let unsupported = match resp.prefetched_plans[0].result.as_ref().unwrap() {
+        scan_plan_result::Result::Unsupported(e) => e,
+        other => panic!("expected unsupported plan result, got {other:?}"),
+    };
+    let kernel = unsupported.kernel_error.as_ref().expect("kernel error");
+    assert_eq!(kernel.code, codes::UNSUPPORTED);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invalid_timezone_on_non_timestamp_partition_is_per_plan_unsupported() {
+    let fx = fixture("basic_partitioned");
+    let version = latest_version(&fx);
+    let bad = struct_extra_spec(vec![], false, false, Some("Not/AZone"));
+    let good = spec_struct();
+    let server = TestServer::start().await;
+    let mut c = server.client().await;
+    let (resp, _) = run(
+        &mut c,
+        request(&fx, version, vec![bad, good.clone()]),
+        Behavior::default(),
+    )
+    .await
+    .ok();
+    assert_eq!(resp.prefetched_plans.len(), 2);
+    assert!(
+        unsupported_message(&resp.prefetched_plans[0])
+            .contains("Invalid timestamp timezone: Not/AZone"),
+        "{:?}",
+        resp.prefetched_plans[0]
+    );
+    assert_eq!(
+        plan_rows(&resp.prefetched_plans[1]),
+        local_rows_for(&fx, version, &good),
+        "the valid plan in the same request must still compile"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn string_partition_timezone_normalizes_across_dbr_and_reyden_without_changing_rows() {
+    let fx = fixture("basic_partitioned");
+    let version = latest_version(&fx);
+    let dbr_spec = struct_extra_spec(
+        vec![column_path(&["number"]), column_path(&["letter"])],
+        false,
+        false,
+        Some("America/Los_Angeles"),
+    );
+    let reyden_spec = struct_extra_spec(
+        vec![
+            column_path(&["letter"]),
+            column_path(&["number"]),
+            column_path(&["letter"]),
+        ],
+        true,
+        true,
+        None,
+    );
+    let server = TestServer::start().await;
+    let mut c = server.client().await;
+
+    let mut dbr = request(&fx, version, vec![dbr_spec.clone()]);
+    set_client_engine(
+        &mut dbr,
+        "dbr",
+        KERNEL_FEATURES.iter().map(|s| s.to_string()).collect(),
+    );
+    let (first, _) = run(&mut c, dbr, Behavior::default()).await.ok();
+    assert_eq!(
+        plan_rows(&first.prefetched_plans[0]),
+        local_rows_for(&fx, version, &dbr_spec),
+        "DBR-shaped timezone request should match unnormalized local compile"
+    );
+
+    let mut reyden = request(&fx, version, vec![reyden_spec.clone()]);
+    set_client_engine(&mut reyden, "reyden", reyden_kernel_features());
+    let (second, ops) = run(&mut c, reyden, Behavior::default()).await.ok();
+    assert_eq!(resolved(&second), ResolveKind::CacheHit);
+    assert!(ops.is_empty(), "L1 snapshot hit should issue no ops");
+    assert!(second.prefetched_plans[0].cache_hit);
+    assert_eq!(
+        plan_rows(&second.prefetched_plans[0]),
+        local_rows_for(&fx, version, &reyden_spec),
+        "Reyden-shaped request should match unnormalized local compile"
+    );
+    assert_eq!(
+        plan_rows(&first.prefetched_plans[0]),
+        plan_rows(&second.prefetched_plans[0]),
+        "STRING partition timezone is semantically irrelevant and should share one plan"
+    );
+
+    let stats = server.stats().await;
+    assert_eq!(stats.plan_cache_misses_by_engine["dbr"], 1);
+    assert_eq!(stats.plan_cache_hits_by_engine["reyden"], 1);
+    assert_eq!(stats.cross_engine_plan_hits, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn in_flight_plan_join_counts_as_cross_engine_miss() {
+    let fx = fixture("v2-checkpoints-parquet-with-sidecars");
+    let version = latest_version(&fx);
+    let spec = spec_json();
+    let server = TestServer::start_mode(IoMode::Forward).await;
+    let mut c = server.client().await;
+    let (snap, _) = run(&mut c, request(&fx, version, vec![]), Behavior::default())
+        .await
+        .ok();
+    let before = server.stats().await;
+
+    let first_op = Arc::new(Notify::new());
+    let mut driver_req = plan_request(&snap, spec.clone());
+    set_plan_client_engine(
+        &mut driver_req,
+        "dbr",
+        KERNEL_FEATURES.iter().map(|s| s.to_string()).collect(),
+    );
+    let mut driver_client = server.client().await;
+    let driver_first_op = first_op.clone();
+    let driver = tokio::spawn(async move {
+        run_scan_plan(
+            &mut driver_client,
+            driver_req,
+            Behavior {
+                op_delay: Duration::from_millis(200),
+                first_op: Some(driver_first_op),
+                ..Default::default()
+            },
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), first_op.notified())
+        .await
+        .expect("plan generation should issue an op for this fixture");
+
+    let mut waiter_req = plan_request(&snap, spec);
+    set_plan_client_engine(&mut waiter_req, "reyden", reyden_kernel_features());
+    let mut waiter_client = server.client().await;
+    let waiter = tokio::spawn(async move {
+        run_scan_plan(&mut waiter_client, waiter_req, Behavior::default()).await
+    });
+
+    let (driver_resp, _) = driver.await.unwrap().ok();
+    let (waiter_resp, waiter_ops) = waiter.await.unwrap().ok();
+    assert!(
+        waiter_ops.is_empty(),
+        "waiter should join the in-flight plan"
+    );
+    assert_eq!(
+        waiter_resp.plan.as_ref().unwrap().result,
+        driver_resp.plan.as_ref().unwrap().result
+    );
+
+    let after = server.stats().await;
+    let miss_delta = |engine: &str| {
+        after
+            .plan_cache_misses_by_engine
+            .get(engine)
+            .copied()
+            .unwrap_or_default()
+            - before
+                .plan_cache_misses_by_engine
+                .get(engine)
+                .copied()
+                .unwrap_or_default()
+    };
+    assert_eq!(miss_delta("dbr"), 1);
+    assert_eq!(miss_delta("reyden"), 1);
+    assert_eq!(
+        after.cross_engine_plan_hits - before.cross_engine_plan_hits,
+        1
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -21,6 +21,7 @@ pub mod renewal;
 pub mod service;
 pub mod stats;
 pub mod store;
+pub mod test_fixtures;
 pub mod timetravel;
 
 /// Generated messages and gRPC stubs for `delta.kernel.server.v1`.

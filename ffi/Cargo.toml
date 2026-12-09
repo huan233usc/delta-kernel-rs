@@ -56,9 +56,7 @@ itertools = "0.14.0"
 rstest = "0.23"
 
 [features]
-# Keep FFI cfg gates aligned with root workspace builds where another member enables the matching
-# kernel in-dev feature.
-default = ["default-engine-rustls", "arrow", "geo-type-in-dev", "adaptive-metadata-in-dev"]
+default = ["default-engine-rustls", "arrow"]
 default-engine-native-tls = ["delta_kernel/default-engine-base", "dep:delta_kernel_default_engine", "delta_kernel_default_engine/native-tls", "default-engine-base"]
 default-engine-rustls = ["delta_kernel/default-engine-base", "dep:delta_kernel_default_engine", "delta_kernel_default_engine/rustls", "default-engine-base"]
 delta-kernel-unity-catalog = [ "dep:delta-kernel-unity-catalog", "dep:unity-catalog-delta-client-api" ]
