@@ -65,10 +65,12 @@ Reyden builds at the same `kernel_rev` can share one server and cache.
 
 Allowed non-semantic features are Arrow ABI selection (`arrow-60`), test helpers (`test-utils`),
 writer-only checks (`check-constraints-in-dev`, `checkpoint-protection`), FFI-only UC integration
-(`delta-kernel-unity-catalog`), `internal-api`, `default-engine-*` variants, and
+(`delta-kernel-unity-catalog`), `internal-api`, the explicit default-engine variants
+(`default-engine-base`, `default-engine-rustls`, `default-engine-native-tls`), and
 `adaptive-metadata-in-dev`. `adaptive-metadata-in-dev` is handled per table: if the client omits it
 and a resolved table needs adaptive metadata (`adaptiveMetadata-preview`/`adaptiveMetadata` protocol
-state, AMT checkpoint state, or CRC `lastManifestCommit` state), the snapshot response still
+state, `_last_checkpoint` AMT checkpoint state, snapshot checkpoint-action /
+`lastManifestCommit` state, or CRC `lastManifestCommit` state), the snapshot response still
 succeeds but no hint is returned and each requested plan is `UNSUPPORTED` with a kernel
 `Unsupported` error. A semantic mismatch fails with `VERSION_MISMATCH` and names the differing
 feature before any op is issued.
@@ -253,6 +255,12 @@ The snapshot it runs on:
 - **Catalog-managed tables**: the request's `catalog_latest`.
 
 Results are not cached; only the latest instance is.
+All response fields are integers (`version`, `commit_timestamp_ms`,
+`earliest_recreatable_version`, `latest_version`); the server does not return log paths or hint
+bytes on this RPC. On AMT tables, `earliest_recreatable_version` follows kernel AMT semantics for
+the resolved latest/catalog snapshot. This RPC is not gated on the client's
+`adaptive-metadata-in-dev` feature because it returns only integer history bounds, not a reusable
+snapshot hint or scan-plan state.
 
 | target | semantics (mirrors) | response |
 |---|---|---|
@@ -347,12 +355,18 @@ Never written to L2:
   state, and their requested plans are per-plan `UNSUPPORTED`.
 - **Wire format:** the wire hint and L2 hint intentionally share `hint::FORMAT`. AMT-only fields are
   optional/tagged and omitted when absent, so a non-AMT decoder can decode every non-AMT hint the
-  server sends to a client without `adaptive-metadata-in-dev`.
+  server sends to a client without `adaptive-metadata-in-dev`. The format is currently `2`;
+  previous entries are treated as misses.
 - **Secrets:** the hint contains log identity, protocol, metadata, checkpoint hint and CRC state
   only; request auth, bearer tokens and storage credentials are never encoded.
 - **Result:** all fixtures below round-trip, and the rebuilt snapshots give equal `SnapshotInfo`,
   CRC state and normalized plans (`tests/v10.rs`), including `crc-full`'s inline `allFiles` and
   a log-compaction table.
+- **No-AMT decoder regression:** run
+  `CARGO_TARGET_DIR=/ephemeral/cargo-out/dks-server cargo +1.95.0 test -p delta-kernel-server-no-amt-decoder-test`
+  by itself. Running that package in the same cargo invocation as `delta-kernel-server` intentionally
+  fails the runtime AMT rejection guard because Cargo unifies the server's
+  `adaptive-metadata-in-dev` feature into the shared kernel build.
 
 `DebugStats` (test hooks):
 - `l1_entries`, `l1_bytes` (estimated: snapshot heap + `SnapshotInfo` + plans);

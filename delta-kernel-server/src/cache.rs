@@ -83,6 +83,9 @@ pub const SEMANTIC_KERNEL_FEATURES: &[&str] = &["declarative-plans", "geo-type-i
 const AMT_KERNEL_FEATURE: &str = "adaptive-metadata-in-dev";
 const AMT_TABLE_FEATURES: &[&str] = &["adaptiveMetadata", "adaptiveMetadata-preview"];
 const KNOWN_NON_SEMANTIC_KERNEL_FEATURES: &[&str] = &[
+    "default-engine-base",
+    "default-engine-native-tls",
+    "default-engine-rustls",
     "delta-kernel-unity-catalog",
     "checkpoint-protection",
     "check-constraints-in-dev",
@@ -201,7 +204,6 @@ pub fn tail_digest(tail: &TailId) -> String {
 fn is_known_kernel_feature(feature: &str) -> bool {
     SEMANTIC_KERNEL_FEATURES.contains(&feature)
         || KNOWN_NON_SEMANTIC_KERNEL_FEATURES.contains(&feature)
-        || feature.starts_with("default-engine-")
 }
 
 fn client_has_kernel_feature(client: Option<&proto::ClientInfo>, feature: &str) -> bool {
@@ -276,6 +278,10 @@ pub struct Instance {
     /// Memoized encoded snapshot hint bytes. `Err` is memoized too so unencodable snapshots stay
     /// nonfatal and cheap on repeated requests.
     snapshot_hint: OnceLock<Result<Vec<u8>, String>>,
+    /// Memoized reason a no-AMT client cannot safely consume a hint or scan plan for this
+    /// snapshot. `None` is memoized too so repeated GetSnapshot/GetScanPlan calls do not clone the
+    /// log segment and CRC through `Snapshot::to_snapshot_hint`.
+    adaptive_metadata_reason: OnceLock<Option<String>>,
 }
 
 enum PlanSlot {
@@ -313,6 +319,7 @@ impl Instance {
             l2_table,
             cached: AtomicBool::new(false),
             snapshot_hint: OnceLock::new(),
+            adaptive_metadata_reason: OnceLock::new(),
         };
         if let Some(hint) = snapshot_hint {
             let _ = this.snapshot_hint.set(hint);
@@ -349,11 +356,36 @@ impl Instance {
                     Err(why) => why.len(),
                 })
                 .unwrap_or_default()
+            + self
+                .adaptive_metadata_reason
+                .get()
+                .and_then(|reason| reason.as_ref().map(String::len))
+                .unwrap_or_default()
     }
 
     fn snapshot_hint(&self, location: &str) -> Result<Vec<u8>, String> {
         self.snapshot_hint
             .get_or_init(|| crate::hint::encode(&self.snapshot, location))
+            .clone()
+    }
+
+    fn adaptive_metadata_required_reason(&self) -> Option<String> {
+        self.adaptive_metadata_reason
+            .get_or_init(|| {
+                if let Some(protocol) = self.info.protocol.as_ref()
+                    && (protocol_feature_list_has_amt(protocol.reader_features.as_ref())
+                        || protocol_feature_list_has_amt(protocol.writer_features.as_ref()))
+                {
+                    return Some("table protocol enables adaptiveMetadata-preview".into());
+                }
+                match crate::hint::adaptive_metadata_state_reason(&self.snapshot) {
+                    Ok(Some(reason)) => Some(reason.into()),
+                    Ok(None) => None,
+                    Err(why) => Some(format!(
+                        "snapshot hint export failed while checking adaptiveMetadata state: {why}"
+                    )),
+                }
+            })
             .clone()
     }
 }
@@ -1327,7 +1359,7 @@ impl Core {
             );
         }
         if !client_has_kernel_feature(client, AMT_KERNEL_FEATURE)
-            && let Some(reason) = Self::adaptive_metadata_required_reason(instance)
+            && let Some(reason) = instance.adaptive_metadata_required_reason()
         {
             return (
                 Vec::new(),
@@ -1349,19 +1381,6 @@ impl Core {
                 proto::SnapshotHintStatus::SnapshotHintEncodeFailed,
                 format!("snapshot_hint unavailable: {why}"),
             ),
-        }
-    }
-
-    fn adaptive_metadata_required_reason(instance: &Instance) -> Option<String> {
-        if let Some(protocol) = instance.info.protocol.as_ref()
-            && (protocol_feature_list_has_amt(protocol.reader_features.as_ref())
-                || protocol_feature_list_has_amt(protocol.writer_features.as_ref()))
-        {
-            return Some("table protocol enables adaptiveMetadata-preview".into());
-        }
-        match crate::hint::adaptive_metadata_state_reason(&instance.snapshot) {
-            Ok(Some(reason)) => Some(reason.into()),
-            Ok(None) | Err(_) => None,
         }
     }
 
@@ -1508,7 +1527,7 @@ impl Core {
         let plan_started = Instant::now();
         let mut plans = Vec::with_capacity(req.prefetch_plans.len());
         let amt_plan_gate = (!client_has_kernel_feature(req.client.as_ref(), AMT_KERNEL_FEATURE))
-            .then(|| Self::adaptive_metadata_required_reason(&instance))
+            .then(|| instance.adaptive_metadata_required_reason())
             .flatten();
         for spec in &req.prefetch_plans {
             if let Some(reason) = &amt_plan_gate {
@@ -1624,7 +1643,7 @@ impl Core {
         let resolve_us = started.elapsed().as_micros() as i64;
         let plan_started = Instant::now();
         let plan = if !client_has_kernel_feature(req.client.as_ref(), AMT_KERNEL_FEATURE)
-            && let Some(reason) = Self::adaptive_metadata_required_reason(&instance)
+            && let Some(reason) = instance.adaptive_metadata_required_reason()
         {
             Self::unsupported_amt_plan(&reason)
         } else {

@@ -1040,9 +1040,9 @@ async fn get_snapshot_hint_is_opt_in_and_rebuilds_with_zero_io() {
     with_token.include_snapshot_hint = true;
     let token_resp = run(&mut c, with_token, Behavior::default()).await.ok().0;
     assert!(!token_resp.snapshot_hint.is_empty());
+    let decoded_hint = zstd::decode_all(token_resp.snapshot_hint.as_slice()).unwrap();
     assert!(
-        !token_resp
-            .snapshot_hint
+        !decoded_hint
             .windows(token.len())
             .any(|window| window == token.as_bytes()),
         "bearer token bytes must not appear in snapshot_hint"

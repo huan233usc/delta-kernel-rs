@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Bumped on any change to the encoding; a different format is treated as absent.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 struct HintWire {
@@ -91,7 +91,11 @@ struct CrcWire {
     num_deleted_records: Option<i64>,
     num_deletion_vectors: Option<i64>,
     deleted_record_counts: Option<Vec<i64>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "lastManifestCommit",
+        skip_serializing_if = "Option::is_none"
+    )]
     last_manifest_commit: Option<LastManifestCommit>,
 }
 
@@ -113,6 +117,12 @@ pub fn adaptive_metadata_state_reason(snapshot: &Snapshot) -> Result<Option<&'st
     let hint = snapshot
         .to_snapshot_hint()
         .map_err(|e| format!("to_snapshot_hint: {e}"))?;
+    adaptive_metadata_hint_state_reason(&hint)
+}
+
+fn adaptive_metadata_hint_state_reason(
+    hint: &SnapshotHint,
+) -> Result<Option<&'static str>, String> {
     let protocol_has_amt = |features: Option<&[delta_kernel::table_features::TableFeature]>| {
         features.is_some_and(|features| {
             features.iter().any(|feature| {
@@ -132,7 +142,9 @@ pub fn adaptive_metadata_state_reason(snapshot: &Snapshot) -> Result<Option<&'st
         let value = serde_json::to_value(last_checkpoint)
             .map_err(|e| format!("serialize last checkpoint hint: {e}"))?;
         if value.get("checkpointType").is_some() || value.get("amtCheckpoint").is_some() {
-            return Ok(Some("last-checkpoint hint carries adaptiveMetadata state"));
+            return Ok(Some(
+                "last-checkpoint hint carries adaptiveMetadata checkpoint state",
+            ));
         }
     }
     if hint
@@ -417,4 +429,71 @@ pub fn rebuild(bytes: &[u8], table_root: &str, version: i64) -> Result<SnapshotR
         .with_snapshot_hint(hint)
         .build(&engine)
         .map_err(|e| format!("rebuild from hint: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use delta_kernel::engine::sync::plan::SyncPlanExecutor;
+    use serde_json::json;
+
+    use super::*;
+
+    fn fixture_wire(name: &str) -> (String, Value) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../kernel/tests/data")
+            .join(name)
+            .canonicalize()
+            .unwrap();
+        let table_root = url::Url::from_directory_path(root).unwrap().to_string();
+        let engine = PlanBasedEngine::new(None, Arc::new(SyncPlanExecutor::default()));
+        let snapshot = Snapshot::builder_for(&table_root).build(&engine).unwrap();
+        let bytes = encode(&snapshot, &table_root).unwrap();
+        let json_bytes = zstd::decode_all(bytes.as_slice()).unwrap();
+        let wire = serde_json::from_slice(&json_bytes).unwrap();
+        (table_root, wire)
+    }
+
+    fn decode_wire(table_root: &str, wire: &Value) -> SnapshotHint {
+        let json = serde_json::to_vec(wire).unwrap();
+        let bytes = zstd::encode_all(json.as_slice(), 3).unwrap();
+        decode(&bytes, table_root).unwrap()
+    }
+
+    #[test]
+    fn adaptive_metadata_reason_detects_crc_last_manifest_commit() {
+        let (table_root, mut wire) = fixture_wire("crc-full");
+        wire["crc"]["lastManifestCommit"] = json!({
+            "version": 0,
+            "contentRootVersion": 0
+        });
+
+        let hint = decode_wire(&table_root, &wire);
+
+        assert_eq!(
+            adaptive_metadata_hint_state_reason(&hint).unwrap(),
+            Some("CRC carries lastManifestCommit adaptiveMetadata state")
+        );
+    }
+
+    #[test]
+    fn adaptive_metadata_reason_detects_amt_checkpoint_hint() {
+        let (table_root, mut wire) = fixture_wire("crc-full");
+        wire["last_checkpoint_hint"] = json!({
+            "version": 0,
+            "size": 1,
+            "checkpointType": "AdaptiveMetadataTree",
+            "amtCheckpoint": {
+                "manifestCommitVersion": 0
+            }
+        });
+
+        let hint = decode_wire(&table_root, &wire);
+
+        assert_eq!(
+            adaptive_metadata_hint_state_reason(&hint).unwrap(),
+            Some("last-checkpoint hint carries adaptiveMetadata checkpoint state")
+        );
+    }
 }

@@ -957,31 +957,46 @@ fn engine_request(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cache_key_ignores_engine_name_and_dbr_version() {
     for empty_table_id in [false, true] {
-        let fx = fixture("table-without-dv-small");
-        let server = TestServer::start().await;
-        let mut c = server.client().await;
-        let features: Vec<String> = KERNEL_FEATURES.iter().map(|s| s.to_string()).collect();
+        let dbr_features: Vec<String> = KERNEL_FEATURES.iter().map(|s| s.to_string()).collect();
+        let cases = [
+            (
+                "identical-features",
+                dbr_features.clone(),
+                dbr_features.clone(),
+            ),
+            (
+                "dbr-features-vs-reyden-features",
+                dbr_features.clone(),
+                reyden_kernel_features(),
+            ),
+        ];
+        for (case, first_features, second_features) in cases {
+            let fx = fixture("table-without-dv-small");
+            let server = TestServer::start().await;
+            let mut c = server.client().await;
 
-        let dbr = engine_request(
-            &fx,
-            empty_table_id,
-            "dbr",
-            "15.4.x-scala2.12",
-            features.clone(),
-        );
-        let (first, _) = run(&mut c, dbr, Behavior::default()).await.ok();
-        assert_eq!(resolved(&first), ResolveKind::FullBuild);
-        assert_eq!(server.stats().await.builds_started, 1);
+            let dbr = engine_request(
+                &fx,
+                empty_table_id,
+                "dbr",
+                "15.4.x-scala2.12",
+                first_features,
+            );
+            let (first, _) = run(&mut c, dbr, Behavior::default()).await.ok();
+            assert_eq!(resolved(&first), ResolveKind::FullBuild, "{case}");
+            assert_eq!(server.stats().await.builds_started, 1, "{case}");
 
-        let reyden = engine_request(&fx, empty_table_id, "reyden", "reyden-0.1", features);
-        let (second, ops) = run(&mut c, reyden, Behavior::default()).await.ok();
-        assert_eq!(resolved(&second), ResolveKind::CacheHit);
-        assert!(ops.is_empty());
-        assert_eq!(
-            server.stats().await.builds_started,
-            1,
-            "engine identity and dbr_version must not split L1"
-        );
+            let reyden =
+                engine_request(&fx, empty_table_id, "reyden", "reyden-0.1", second_features);
+            let (second, ops) = run(&mut c, reyden, Behavior::default()).await.ok();
+            assert_eq!(resolved(&second), ResolveKind::CacheHit, "{case}");
+            assert!(ops.is_empty(), "{case}");
+            assert_eq!(
+                server.stats().await.builds_started,
+                1,
+                "{case}: engine identity, dbr_version and non-semantic features must not split L1"
+            );
+        }
     }
 }
 
