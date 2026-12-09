@@ -11,8 +11,9 @@ use delta_kernel_server::cache::{CacheConfig, IoMode, KERNEL_FEATURES, SEMANTIC_
 use delta_kernel_server::errors::codes;
 use delta_kernel_server::normalize::normalize_plan_bytes;
 use delta_kernel_server::proto::error::Code;
-use delta_kernel_server::proto::{self, ResolveKind, scan_plan_result};
+use delta_kernel_server::proto::{self, ResolveKind, scan_plan_result, stats_options};
 use prost::Message as _;
+use serde_json::Value;
 use tokio::sync::Notify;
 
 // ------------------------------------------------------------------------------------------------
@@ -936,6 +937,102 @@ fn reyden_kernel_features() -> Vec<String> {
     features
 }
 
+fn column_path(parts: &[&str]) -> proto::ColumnPath {
+    proto::ColumnPath {
+        parts: parts.iter().map(|p| p.to_string()).collect(),
+    }
+}
+
+fn stats_spec(
+    kind: stats_options::Kind,
+    extra_indexed_columns: Vec<proto::ColumnPath>,
+    requested_columns: Vec<proto::ColumnPath>,
+    variant_min_max: bool,
+    geometry_min_max: bool,
+    timestamp_timezone: Option<&str>,
+) -> proto::ScanPlanSpec {
+    proto::ScanPlanSpec {
+        stats: Some(proto::StatsOptions {
+            kind: kind as i32,
+            extra_indexed_columns,
+            requested_columns,
+            variant_min_max,
+            geometry_min_max,
+        }),
+        partition_values: proto::PartitionValuesMode::WithStruct as i32,
+        timestamp_timezone: timestamp_timezone.map(str::to_string),
+    }
+}
+
+fn struct_extra_spec(
+    extras: Vec<proto::ColumnPath>,
+    variant_min_max: bool,
+    geometry_min_max: bool,
+    timestamp_timezone: Option<&str>,
+) -> proto::ScanPlanSpec {
+    stats_spec(
+        stats_options::Kind::AllStructWithExtraIndexed,
+        extras,
+        vec![],
+        variant_min_max,
+        geometry_min_max,
+        timestamp_timezone,
+    )
+}
+
+fn struct_columns_spec(columns: Vec<proto::ColumnPath>) -> proto::ScanPlanSpec {
+    stats_spec(
+        stats_options::Kind::StructColumns,
+        vec![],
+        columns,
+        false,
+        false,
+        None,
+    )
+}
+
+fn set_client_engine(req: &mut proto::GetSnapshotRequest, engine: &str, features: Vec<String>) {
+    let client = req.client.as_mut().unwrap();
+    client.engine_name = engine.into();
+    client.dbr_version = format!("{engine}-test");
+    client.kernel_features = features;
+}
+
+fn plan_rows(result: &proto::ScanPlanResult) -> Vec<Value> {
+    let bytes = plan_bytes(result).expect("non-empty plan");
+    rows_sorted_by_path(&execute_plan(
+        delta_kernel_server::decode::decode_plan(bytes).unwrap(),
+    ))
+}
+
+fn local_rows_for(fx: &Fixture, version: i64, spec: &proto::ScanPlanSpec) -> Vec<Value> {
+    let snapshot = local_snapshot(fx, Some(version));
+    rows_sorted_by_path(&execute_plan(
+        local_plan(&snapshot, spec)
+            .expect("local plan")
+            .expect("plan"),
+    ))
+}
+
+fn row_value<'a>(row: &'a Value, field: &str) -> Option<&'a Value> {
+    row.get(field)
+        .or_else(|| row.get("add").and_then(|add| add.get(field)))
+}
+
+fn stat_object_has_key(row: &Value, stat: &str, key: &str) -> bool {
+    row_value(row, "stats_parsed")
+        .and_then(|stats| stats.get(stat))
+        .and_then(Value::as_object)
+        .is_some_and(|obj| obj.contains_key(key))
+}
+
+fn unsupported_message(result: &proto::ScanPlanResult) -> &str {
+    match result.result.as_ref().expect("plan result") {
+        scan_plan_result::Result::Unsupported(e) => &e.message,
+        other => panic!("expected unsupported plan result, got {other:?}"),
+    }
+}
+
 fn engine_request(
     fx: &Fixture,
     empty_table_id: bool,
@@ -998,6 +1095,176 @@ async fn cache_key_ignores_engine_name_and_dbr_version() {
             );
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn normalized_specs_share_plan_cache_across_dbr_and_reyden() {
+    let fx = fixture("table-without-dv-small");
+    let version = latest_version(&fx);
+    let dbr_spec = struct_extra_spec(
+        vec![column_path(&["value"]), column_path(&["id"])],
+        false,
+        false,
+        Some("America/Los_Angeles"),
+    );
+    let reyden_spec = struct_extra_spec(
+        vec![
+            column_path(&["id"]),
+            column_path(&["value"]),
+            column_path(&["id"]),
+        ],
+        true,
+        true,
+        None,
+    );
+    let server = TestServer::start().await;
+    let mut c = server.client().await;
+
+    let mut dbr = request(&fx, version, vec![dbr_spec.clone()]);
+    set_client_engine(
+        &mut dbr,
+        "dbr",
+        KERNEL_FEATURES.iter().map(|s| s.to_string()).collect(),
+    );
+    let (first, _) = run(&mut c, dbr, Behavior::default()).await.ok();
+    assert!(!first.prefetched_plans[0].cache_hit);
+    assert_eq!(
+        plan_rows(&first.prefetched_plans[0]),
+        local_rows_for(&fx, version, &dbr_spec),
+        "normalizing DBR-shaped spec must not change rows"
+    );
+
+    let mut reyden = request(&fx, version, vec![reyden_spec.clone()]);
+    set_client_engine(&mut reyden, "reyden", reyden_kernel_features());
+    let (second, ops) = run(&mut c, reyden, Behavior::default()).await.ok();
+    assert_eq!(resolved(&second), ResolveKind::CacheHit);
+    assert!(ops.is_empty(), "L1 snapshot hit should issue no ops");
+    assert!(second.prefetched_plans[0].cache_hit);
+    assert_eq!(
+        plan_rows(&second.prefetched_plans[0]),
+        local_rows_for(&fx, version, &reyden_spec),
+        "normalizing Reyden-shaped spec must not change rows"
+    );
+    assert_eq!(
+        plan_rows(&first.prefetched_plans[0]),
+        plan_rows(&second.prefetched_plans[0]),
+        "DBR and Reyden shapes should compile to one plan for this snapshot"
+    );
+
+    let stats = server.stats().await;
+    assert_eq!(stats.builds_started, 1);
+    assert_eq!(stats.plan_cache_misses_by_engine["dbr"], 1);
+    assert_eq!(stats.plan_cache_hits_by_engine["reyden"], 1);
+    assert_eq!(stats.cross_engine_plan_hits, 1);
+    assert_eq!(stats.snapshot_cache_hits_by_engine["reyden"], 1);
+    assert_eq!(stats.cross_engine_snapshot_hits, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timestamp_partition_timezone_stays_in_plan_key() {
+    let fx = fixture("timestamp-partitioned-table");
+    let version = latest_version(&fx);
+    let utc = struct_extra_spec(vec![], false, false, Some("UTC"));
+    let la = struct_extra_spec(vec![], false, false, Some("America/Los_Angeles"));
+    let server = TestServer::start().await;
+    let mut c = server.client().await;
+    let (resp, _) = run(
+        &mut c,
+        request(&fx, version, vec![utc, la]),
+        Behavior::default(),
+    )
+    .await
+    .ok();
+    assert!(
+        unsupported_message(&resp.prefetched_plans[0]).contains("with_timestamp_timezone"),
+        "{:?}",
+        resp.prefetched_plans[0]
+    );
+    assert!(
+        unsupported_message(&resp.prefetched_plans[1]).contains("with_timestamp_timezone"),
+        "{:?}",
+        resp.prefetched_plans[1]
+    );
+    assert!(
+        !resp.prefetched_plans[0].cache_hit && !resp.prefetched_plans[1].cache_hit,
+        "different TIMESTAMP timezones must not share a cached result while kernel cannot build \
+         declarative plans for them"
+    );
+    assert_eq!(server.stats().await.plan_cache_misses_by_engine["dbr"], 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn variant_min_max_splits_key_and_reaches_stats() {
+    let fx = fixture("unshredded-variant");
+    let version = latest_version(&fx);
+    let off = struct_extra_spec(vec![], false, false, None);
+    let on = struct_extra_spec(vec![], true, false, None);
+    let server = TestServer::start().await;
+    let mut c = server.client().await;
+    let (resp, _) = run(
+        &mut c,
+        request(&fx, version, vec![off.clone(), on.clone()]),
+        Behavior::default(),
+    )
+    .await
+    .ok();
+    let off_bytes = plan_bytes(&resp.prefetched_plans[0]).expect("variant off plan");
+    let on_bytes = plan_bytes(&resp.prefetched_plans[1]).expect("variant on plan");
+    assert_eq!(
+        plan_rows(&resp.prefetched_plans[0]),
+        local_rows_for(&fx, version, &off),
+        "variant-off remote plan should match the unnormalized local spec"
+    );
+    assert_eq!(
+        plan_rows(&resp.prefetched_plans[1]),
+        local_rows_for(&fx, version, &on),
+        "variant-on remote plan should match the unnormalized local spec"
+    );
+    assert_ne!(
+        normalize_plan_bytes(off_bytes).unwrap(),
+        normalize_plan_bytes(on_bytes).unwrap(),
+        "variant min/max changes the compiled plan for a VARIANT table"
+    );
+    let off_plan = format!(
+        "{:#?}",
+        delta_kernel_server::decode::decode_plan(off_bytes).unwrap()
+    );
+    let on_plan = format!(
+        "{:#?}",
+        delta_kernel_server::decode::decode_plan(on_bytes).unwrap()
+    );
+    assert!(
+        on_plan.matches("name: \"v\"").count() > off_plan.matches("name: \"v\"").count(),
+        "variant min/max plan should include additional v fields: off={off_plan} on={on_plan}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn struct_columns_returns_requested_stats_columns() {
+    let fx = fixture("parsed-stats");
+    let version = latest_version(&fx);
+    let spec = struct_columns_spec(vec![column_path(&["salary"])]);
+    let server = TestServer::start().await;
+    let mut c = server.client().await;
+    let (resp, _) = run(
+        &mut c,
+        request(&fx, version, vec![spec.clone()]),
+        Behavior::default(),
+    )
+    .await
+    .ok();
+    let rows = plan_rows(&resp.prefetched_plans[0]);
+    assert_eq!(rows, local_rows_for(&fx, version, &spec));
+    assert!(
+        rows.iter()
+            .any(|row| stat_object_has_key(row, "minValues", "salary")),
+        "STRUCT_COLUMNS should include requested salary stats: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .all(|row| !stat_object_has_key(row, "minValues", "id")),
+        "STRUCT_COLUMNS should not include unrequested id stats: {rows:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

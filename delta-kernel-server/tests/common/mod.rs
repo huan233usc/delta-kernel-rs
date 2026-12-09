@@ -369,6 +369,9 @@ pub fn spec_json() -> proto::ScanPlanSpec {
         stats: Some(proto::StatsOptions {
             kind: stats_options::Kind::JsonOnly as i32,
             extra_indexed_columns: vec![],
+            requested_columns: vec![],
+            variant_min_max: false,
+            geometry_min_max: false,
         }),
         partition_values: proto::PartitionValuesMode::WithStruct as i32,
         timestamp_timezone: None,
@@ -380,6 +383,9 @@ pub fn spec_struct() -> proto::ScanPlanSpec {
         stats: Some(proto::StatsOptions {
             kind: stats_options::Kind::AllStructWithExtraIndexed as i32,
             extra_indexed_columns: vec![],
+            requested_columns: vec![],
+            variant_min_max: false,
+            geometry_min_max: false,
         }),
         partition_values: proto::PartitionValuesMode::WithStruct as i32,
         timestamp_timezone: None,

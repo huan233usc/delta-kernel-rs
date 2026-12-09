@@ -35,6 +35,18 @@ fn plan_of(bytes: Vec<u8>) -> proto::ScanPlanResult {
     }
 }
 
+fn spec_struct_with_extra_value() -> proto::ScanPlanSpec {
+    let mut spec = spec_struct();
+    spec.stats
+        .as_mut()
+        .expect("struct stats")
+        .extra_indexed_columns
+        .push(proto::ColumnPath {
+            parts: vec!["value".into()],
+        });
+    spec
+}
+
 fn hidden_files(root: &Path) -> Vec<String> {
     list_files(root)
         .into_iter()
@@ -868,10 +880,7 @@ async fn two_server_processes_share_l2_dir_with_one_build() {
     );
     assert_eq!((sb.l2_hits, sb.l2_misses), (1, 0));
     // A plan B's process generates is served to A's process from the directory.
-    let other_spec = proto::ScanPlanSpec {
-        timestamp_timezone: Some("America/Los_Angeles".into()),
-        ..spec_json()
-    };
+    let other_spec = spec_struct_with_extra_value();
     let (p, _) = run_scan_plan(
         &mut cb,
         plan_request(&rb, other_spec.clone()),
@@ -1326,10 +1335,7 @@ async fn read_only_server_serves_from_l2_and_never_writes() {
         (la, vb)
     };
     let before = tree_digest(l2.path());
-    let other_spec = proto::ScanPlanSpec {
-        timestamp_timezone: Some("Europe/Berlin".into()),
-        ..spec_json()
-    };
+    let other_spec = spec_struct_with_extra_value();
 
     // Preloaded, read-only.
     let (p, _, line) = start_preloaded("ro-warm", l2.path(), 0, &["--l2-read-only"]).await;

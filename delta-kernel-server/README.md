@@ -69,8 +69,9 @@ writer-only checks (`check-constraints-in-dev`, `checkpoint-protection`), FFI-on
 (`default-engine-base`, `default-engine-rustls`, `default-engine-native-tls`), and
 `adaptive-metadata-in-dev`. `adaptive-metadata-in-dev` is handled per table: if the client omits it
 and a resolved table needs adaptive metadata (`adaptiveMetadata-preview`/`adaptiveMetadata` protocol
-state, `_last_checkpoint` AMT checkpoint state, snapshot checkpoint-action /
-`lastManifestCommit` state, or CRC `lastManifestCommit` state), the snapshot response still
+state, `_last_checkpoint` AMT checkpoint state, or CRC `lastManifestCommit` state; snapshot-level
+AMT checkpoint action / `lastManifestCommit` state is always paired with the protocol feature, so
+the protocol check covers it), the snapshot response still
 succeeds but no hint is returned and each requested plan is `UNSUPPORTED` with a kernel
 `Unsupported` error. A semantic mismatch fails with `VERSION_MISMATCH` and names the differing
 feature before any op is issued.
@@ -363,15 +364,18 @@ Never written to L2:
   CRC state and normalized plans (`tests/v10.rs`), including `crc-full`'s inline `allFiles` and
   a log-compaction table.
 - **No-AMT decoder regression:** run
-  `CARGO_TARGET_DIR=/ephemeral/cargo-out/dks-server cargo +1.95.0 test -p delta-kernel-server-no-amt-decoder-test`
-  by itself. Running that package in the same cargo invocation as `delta-kernel-server` intentionally
-  fails the runtime AMT rejection guard because Cargo unifies the server's
-  `adaptive-metadata-in-dev` feature into the shared kernel build.
+  `CARGO_TARGET_DIR=/ephemeral/cargo-out/dks-server cargo +1.95.0 test --manifest-path delta-kernel-server/no-amt-decoder-test/Cargo.toml`
+  by itself. The crate is excluded from the root workspace and has its own workspace metadata, so
+  root `cargo test` / `cargo clippy --all-features` cannot unify the server's
+  `adaptive-metadata-in-dev` feature into its no-AMT kernel build. Its runtime guard still checks
+  that an `adaptiveMetadata-preview` table fails, and a positive control with the same protocol
+  minus `adaptiveMetadata-preview` builds.
 
 `DebugStats` (test hooks):
 - `l1_entries`, `l1_bytes` (estimated: snapshot heap + `SnapshotInfo` + plans);
 - `l2_hits` / `l2_misses` (L2 snapshot lookups after an L1 miss);
-- `entry_bytes` (`seg_id` → bytes).
+- `entry_bytes` (`seg_id` → bytes);
+- plan and snapshot cache hits/misses by `ClientInfo.engine_name`, plus cross-engine hit counters.
 
 Measured on the kernel fixtures (`snapshot_hints_round_trip_and_sizes`, `--nocapture`). Plans
 are `[JSON_ONLY, ALL_STRUCT]`:
@@ -577,11 +581,23 @@ recorded confirmation time. All of this completes before `bind`.
   catalog `max_catalog_version` plus the same canonical log tail `(version, location, size)`.
   They must also run the same `kernel_rev` and match the semantic kernel feature subset above.
   Exact-version callers that send `expected_log_segment` must send the same canonical segment to
-  hit the same instance. Plan entries additionally require identical `ScanPlanSpec` bytes.
+  hit the same instance. Plan entries additionally require the same normalized `ScanPlanSpec`.
+- **ScanPlanSpec normalization**: before both the plan cache key and plan compilation, the server
+  canonicalizes a spec against the resolved snapshot: `extra_indexed_columns` and
+  `requested_columns` are sorted and de-duplicated; ignored column lists are cleared for the chosen
+  stats kind; `variant_min_max` is cleared when the schema has no VARIANT column, including nested
+  containers; `geometry_min_max` is cleared when the schema has no GEOMETRY/GEOGRAPHY column; and
+  `timestamp_timezone` is dropped unless a partition column is TIMESTAMP. This lets DBR-shaped
+  requests with a session timezone and Reyden-shaped requests with variant/geometry flags share one
+  plan key on ordinary tables, while VARIANT tables, GEOMETRY/GEOGRAPHY tables and TIMESTAMP
+  partition tables still diverge where those options can affect the plan. Kernel
+  `28eef3be` cannot build declarative metadata plans with `timestamp_timezone` on TIMESTAMP
+  partitions; those requests keep distinct keys and return per-plan `UNSUPPORTED`.
 - **Coalescing**: builds coalesce on `(table_id, location, target version)`; plan generation
-  coalesces on `(instance, ScanPlanSpec)`. Each waiting stream joins the job's op channel. If the
-  driving stream dies, the in-flight op is re-sent to the next waiting stream. The job continues
-  and does not restart. With no waiter left, the executor returns `KernelError::Cancelled`.
+  coalesces on `(instance, normalized ScanPlanSpec)`. Each waiting stream joins the job's op
+  channel. If the driving stream dies, the in-flight op is re-sent to the next waiting stream. The
+  job continues and does not restart. With no waiter left, the executor returns
+  `KernelError::Cancelled`.
 - **Errors**: a stream loss or a missed op deadline makes `RemotePlanExecutor` return
   `KernelError::Cancelled`, which surfaces as `CANCELLED` / `DEADLINE`. Only a stream loss hands
   the op to another waiter; a missed deadline fails the build for the driver and every waiter

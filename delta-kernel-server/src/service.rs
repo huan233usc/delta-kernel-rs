@@ -295,6 +295,7 @@ impl DeltaKernelService for KernelService {
         }
         let c = &self.core.counters;
         let l1 = self.core.l1.stats();
+        let cache = c.cache_snapshot();
         Ok(Response::new(proto::DebugStats {
             builds_started: c.builds_started.load(Ordering::Relaxed),
             builds_coalesced: c.builds_coalesced.load(Ordering::Relaxed),
@@ -307,6 +308,12 @@ impl DeltaKernelService for KernelService {
             l2_hits: c.l2_hits.load(Ordering::Relaxed),
             l2_misses: c.l2_misses.load(Ordering::Relaxed),
             entry_bytes: l1.entry_bytes,
+            plan_cache_hits_by_engine: cache.plan_hits_by_engine,
+            plan_cache_misses_by_engine: cache.plan_misses_by_engine,
+            cross_engine_plan_hits: cache.cross_engine_plan_hits,
+            snapshot_cache_hits_by_engine: cache.snapshot_hits_by_engine,
+            snapshot_cache_misses_by_engine: cache.snapshot_misses_by_engine,
+            cross_engine_snapshot_hits: cache.cross_engine_snapshot_hits,
         }))
     }
 

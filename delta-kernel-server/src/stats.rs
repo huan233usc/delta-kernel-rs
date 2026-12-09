@@ -1,5 +1,6 @@
 //! Process-wide counters (exposed through `GetDebugStats`) and injected faults (`InjectFault`).
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
@@ -52,6 +53,91 @@ pub struct ServerCounters {
     pub l2_renewals_written: AtomicI64,
     /// In-process only: GetScanPlan refs naming this server instance.
     pub ref_same_instance: AtomicI64,
+    cache: Mutex<CacheCounters>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CacheCounterSnapshot {
+    pub plan_hits_by_engine: HashMap<String, i64>,
+    pub plan_misses_by_engine: HashMap<String, i64>,
+    pub cross_engine_plan_hits: i64,
+    pub snapshot_hits_by_engine: HashMap<String, i64>,
+    pub snapshot_misses_by_engine: HashMap<String, i64>,
+    pub cross_engine_snapshot_hits: i64,
+}
+
+#[derive(Default)]
+struct CacheCounters {
+    plan_hits_by_engine: HashMap<String, i64>,
+    plan_misses_by_engine: HashMap<String, i64>,
+    cross_engine_plan_hits: i64,
+    snapshot_hits_by_engine: HashMap<String, i64>,
+    snapshot_misses_by_engine: HashMap<String, i64>,
+    cross_engine_snapshot_hits: i64,
+}
+
+impl ServerCounters {
+    pub fn record_plan_hit(&self, engine: &str, creator_engine: &str) {
+        let mut cache = self.cache.lock().unwrap();
+        *cache
+            .plan_hits_by_engine
+            .entry(engine_name(engine))
+            .or_default() += 1;
+        if !creator_engine.is_empty() && creator_engine != engine {
+            cache.cross_engine_plan_hits += 1;
+        }
+    }
+
+    pub fn record_plan_miss(&self, engine: &str) {
+        *self
+            .cache
+            .lock()
+            .unwrap()
+            .plan_misses_by_engine
+            .entry(engine_name(engine))
+            .or_default() += 1;
+    }
+
+    pub fn record_snapshot_hit(&self, engine: &str, creator_engine: &str) {
+        let mut cache = self.cache.lock().unwrap();
+        *cache
+            .snapshot_hits_by_engine
+            .entry(engine_name(engine))
+            .or_default() += 1;
+        if !creator_engine.is_empty() && creator_engine != engine {
+            cache.cross_engine_snapshot_hits += 1;
+        }
+    }
+
+    pub fn record_snapshot_miss(&self, engine: &str) {
+        *self
+            .cache
+            .lock()
+            .unwrap()
+            .snapshot_misses_by_engine
+            .entry(engine_name(engine))
+            .or_default() += 1;
+    }
+
+    pub fn cache_snapshot(&self) -> CacheCounterSnapshot {
+        let cache = self.cache.lock().unwrap();
+        CacheCounterSnapshot {
+            plan_hits_by_engine: cache.plan_hits_by_engine.clone(),
+            plan_misses_by_engine: cache.plan_misses_by_engine.clone(),
+            cross_engine_plan_hits: cache.cross_engine_plan_hits,
+            snapshot_hits_by_engine: cache.snapshot_hits_by_engine.clone(),
+            snapshot_misses_by_engine: cache.snapshot_misses_by_engine.clone(),
+            cross_engine_snapshot_hits: cache.cross_engine_snapshot_hits,
+        }
+    }
+}
+
+fn engine_name(engine: &str) -> String {
+    if engine.is_empty() {
+        "unknown".into()
+    } else {
+        engine.to_string()
+    }
 }
 
 /// One-shot faults armed through `InjectFault`. Each fault fires at most once and is then cleared.

@@ -68,9 +68,12 @@ message FileStatus {
 
 message ColumnPath { repeated string parts = 1; }
 message StatsOptions {
-  enum Kind { JSON_ONLY = 0; ALL_STRUCT_WITH_EXTRA_INDEXED = 1; }
+  enum Kind { JSON_ONLY = 0; ALL_STRUCT_WITH_EXTRA_INDEXED = 1; STRUCT_COLUMNS = 2; }
   Kind kind = 1;
   repeated ColumnPath extra_indexed_columns = 2;
+  repeated ColumnPath requested_columns = 3;      // for STRUCT_COLUMNS
+  bool variant_min_max = 4;                       // opt into VARIANT min/max struct stats
+  bool geometry_min_max = 5;                      // opt into GEOMETRY min/max struct stats
 }
 enum PartitionValuesMode { WITH_STRUCT = 0; }
 message ScanPlanSpec {
@@ -271,6 +274,12 @@ message DebugStats {
   int64 latest_renewals = 6;    // latest re-listings that resolved CACHE_HIT (not in builds_started)
   int64 l1_entries = 7; int64 l1_bytes = 8; int64 l2_hits = 9; int64 l2_misses = 10;  // v10
   map<string, int64> entry_bytes = 11;   // v10: seg_id -> estimated bytes (test hooks only)
+  map<string, int64> plan_cache_hits_by_engine = 12;
+  map<string, int64> plan_cache_misses_by_engine = 13;
+  int64 cross_engine_plan_hits = 14;
+  map<string, int64> snapshot_cache_hits_by_engine = 15;
+  map<string, int64> snapshot_cache_misses_by_engine = 16;
+  int64 cross_engine_snapshot_hits = 17;
 }
 message ResetCacheRequest {} message ResetCacheResponse {}
 message FaultSpec {

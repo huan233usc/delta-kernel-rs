@@ -3,6 +3,7 @@
 use delta_kernel::expressions::ColumnName;
 use delta_kernel::plans::proto::plan as proto_plan;
 use delta_kernel::scan::{PartitionValuesOptions, StatsOptions};
+use delta_kernel::schema::{DataType, PrimitiveType, StructType};
 use delta_kernel::{Engine, KernelError, SnapshotRef};
 use prost::Message as _;
 
@@ -14,11 +15,117 @@ pub fn spec_key(spec: &proto::ScanPlanSpec) -> Vec<u8> {
     spec.encode_to_vec()
 }
 
+fn sorted_unique_columns(columns: &mut Vec<proto::ColumnPath>) {
+    columns.sort_by(|a, b| a.parts.cmp(&b.parts));
+    columns.dedup_by(|a, b| a.parts == b.parts);
+}
+
+fn data_type_contains_variant(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Variant(_) => true,
+        DataType::Struct(s) | DataType::File(s) => schema_contains_variant(s),
+        DataType::Array(a) => data_type_contains_variant(a.element_type()),
+        DataType::Map(m) => {
+            data_type_contains_variant(m.key_type()) || data_type_contains_variant(m.value_type())
+        }
+        #[cfg(feature = "udt-in-dev")]
+        DataType::UserDefined(udt) => data_type_contains_variant(udt.sql_type()),
+        DataType::Primitive(_) => false,
+    }
+}
+
+fn schema_contains_variant(schema: &StructType) -> bool {
+    schema
+        .fields()
+        .any(|field| data_type_contains_variant(field.data_type()))
+}
+
+fn data_type_contains_geometry(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Primitive(PrimitiveType::Geometry(_) | PrimitiveType::Geography(_)) => true,
+        DataType::Struct(s) | DataType::File(s) => schema_contains_geometry(s),
+        DataType::Array(a) => data_type_contains_geometry(a.element_type()),
+        DataType::Map(m) => {
+            data_type_contains_geometry(m.key_type()) || data_type_contains_geometry(m.value_type())
+        }
+        #[cfg(feature = "udt-in-dev")]
+        DataType::UserDefined(udt) => data_type_contains_geometry(udt.sql_type()),
+        DataType::Primitive(_) | DataType::Variant(_) => false,
+    }
+}
+
+fn schema_contains_geometry(schema: &StructType) -> bool {
+    schema
+        .fields()
+        .any(|field| data_type_contains_geometry(field.data_type()))
+}
+
+fn schema_has_timestamp_partition(schema: &StructType, partition_columns: &[String]) -> bool {
+    partition_columns.iter().any(|name| {
+        schema.field(name).is_some_and(|field| {
+            matches!(
+                field.data_type(),
+                DataType::Primitive(PrimitiveType::Timestamp)
+            )
+        })
+    })
+}
+
+/// Snapshot-aware canonical form of a scan spec. This form drives both cache keys and plan
+/// compilation, so equal keys imply equal compiled plans for the same snapshot.
+pub fn normalize_spec_for_snapshot(
+    spec: &proto::ScanPlanSpec,
+    info: &proto::SnapshotInfo,
+) -> Result<proto::ScanPlanSpec, String> {
+    let metadata = info
+        .metadata
+        .as_ref()
+        .ok_or_else(|| "SnapshotInfo.metadata is required to normalize ScanPlanSpec".to_string())?;
+    let schema: StructType = serde_json::from_str(&metadata.schema_string)
+        .map_err(|e| format!("parse SnapshotInfo.metadata.schema_string: {e}"))?;
+    let has_variant = schema_contains_variant(&schema);
+    let has_geometry = schema_contains_geometry(&schema);
+    let has_timestamp_partition =
+        schema_has_timestamp_partition(&schema, &metadata.partition_columns);
+
+    let mut normalized = spec.clone();
+    let stats = normalized
+        .stats
+        .get_or_insert_with(proto::StatsOptions::default);
+    sorted_unique_columns(&mut stats.extra_indexed_columns);
+    sorted_unique_columns(&mut stats.requested_columns);
+    if !has_variant {
+        stats.variant_min_max = false;
+    }
+    if !has_geometry {
+        stats.geometry_min_max = false;
+    }
+    match stats_options::Kind::try_from(stats.kind) {
+        Ok(stats_options::Kind::JsonOnly) => {
+            stats.extra_indexed_columns.clear();
+            stats.requested_columns.clear();
+        }
+        Ok(stats_options::Kind::AllStructWithExtraIndexed) => {
+            stats.requested_columns.clear();
+        }
+        Ok(stats_options::Kind::StructColumns) => {
+            stats.extra_indexed_columns.clear();
+        }
+        Err(_) => {}
+    }
+    if !has_timestamp_partition {
+        normalized.timestamp_timezone = None;
+    }
+    Ok(normalized)
+}
+
 /// Kernel scan options for a spec.
 pub fn scan_options(
     spec: &proto::ScanPlanSpec,
 ) -> Result<(StatsOptions, PartitionValuesOptions), String> {
     let stats = spec.stats.clone().unwrap_or_default();
+    let variant_min_max = stats.variant_min_max;
+    let geometry_min_max = stats.geometry_min_max;
     let stats = match stats_options::Kind::try_from(stats.kind) {
         Ok(stats_options::Kind::JsonOnly) => StatsOptions::json_only(),
         Ok(stats_options::Kind::AllStructWithExtraIndexed) => {
@@ -30,8 +137,18 @@ pub fn scan_options(
                     .collect(),
             )
         }
+        Ok(stats_options::Kind::StructColumns) => StatsOptions::struct_columns(
+            stats
+                .requested_columns
+                .into_iter()
+                .map(|c| ColumnName::new(c.parts))
+                .collect(),
+        ),
         Err(_) => return Err(format!("unknown StatsOptions.Kind {}", stats.kind)),
     };
+    let stats = stats
+        .with_variant_min_max_stats(variant_min_max)
+        .with_geometry_min_max_stats(geometry_min_max);
     let partition = match proto::PartitionValuesMode::try_from(spec.partition_values) {
         Ok(proto::PartitionValuesMode::WithStruct) => PartitionValuesOptions::with_struct(),
         Err(_) => {

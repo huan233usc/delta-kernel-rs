@@ -44,7 +44,7 @@ use crate::info::{
     SegmentId, compute_snapshot_info, has_staged_commits, log_segment_info, segment_id,
 };
 use crate::local_io::{LocalIo, LocalIoPool};
-use crate::plan::{PlanOutcome, generate_plan, spec_key};
+use crate::plan::{PlanOutcome, generate_plan, normalize_spec_for_snapshot, spec_key};
 use crate::proto::error::Code;
 use crate::proto::{self, version_spec};
 use crate::renewal::{DEFAULT_RENEWAL_QUEUE_CAPACITY, Enqueued, Renewal, RenewalQueue};
@@ -210,12 +210,36 @@ fn client_has_kernel_feature(client: Option<&proto::ClientInfo>, feature: &str) 
     client.is_some_and(|client| client.kernel_features.iter().any(|f| f == feature))
 }
 
+fn request_engine_name(client: Option<&proto::ClientInfo>) -> String {
+    client.map_or_else(String::new, |client| client.engine_name.clone())
+}
+
 fn protocol_feature_list_has_amt(features: Option<&proto::FeatureList>) -> bool {
     features.is_some_and(|list| {
         list.features
             .iter()
             .any(|feature| AMT_TABLE_FEATURES.contains(&feature.as_str()))
     })
+}
+
+fn protocol_requires_adaptive_metadata(protocol: Option<&proto::Protocol>) -> bool {
+    protocol.is_some_and(|protocol| {
+        protocol_feature_list_has_amt(protocol.reader_features.as_ref())
+            || protocol_feature_list_has_amt(protocol.writer_features.as_ref())
+    })
+}
+
+fn adaptive_metadata_required_reason_from_hint_state(
+    protocol: Option<&proto::Protocol>,
+    hint_state: Result<Option<&'static str>, String>,
+) -> Option<String> {
+    if protocol_requires_adaptive_metadata(protocol) {
+        return Some("table protocol enables adaptiveMetadata-preview".into());
+    }
+    match hint_state {
+        Ok(Some(reason)) => Some(reason.into()),
+        Ok(None) | Err(_) => None,
+    }
 }
 
 /// `{table_key}` of L2 keys: the UC table id when it is a UUID, else sha256 of the canonical
@@ -270,6 +294,8 @@ pub struct Instance {
     segment_id: Option<SegmentId>,
     /// Digest of `segment_id`: `SnapshotRef.segment_id` and the L2 `seg_id`.
     pub seg_hex: String,
+    /// Advisory engine name of the request that built this in-process instance. Not part of keys.
+    creator_engine: String,
     /// L2 `table_key` of the instance's table.
     l2_table: String,
     /// Set once the instance is in L1. Only such instances (never staged-tail or tainted
@@ -285,7 +311,10 @@ pub struct Instance {
 }
 
 enum PlanSlot {
-    Ready(proto::ScanPlanResult),
+    Ready {
+        result: proto::ScanPlanResult,
+        creator_engine: String,
+    },
     InFlight(Arc<Job<proto::ScanPlanResult>>),
 }
 
@@ -300,6 +329,7 @@ impl Instance {
         catalog_tail: Option<TailId>,
         l2_table: String,
         tick: u64,
+        creator_engine: String,
         snapshot_hint: Option<Result<Vec<u8>, String>>,
     ) -> Self {
         let segment_id = info.log_segment.as_ref().map(segment_id);
@@ -316,6 +346,7 @@ impl Instance {
             catalog_tail,
             segment_id,
             seg_hex,
+            creator_engine,
             l2_table,
             cached: AtomicBool::new(false),
             snapshot_hint: OnceLock::new(),
@@ -341,7 +372,7 @@ impl Instance {
             .unwrap()
             .values()
             .map(|slot| match slot {
-                PlanSlot::Ready(r) => prost::Message::encoded_len(r),
+                PlanSlot::Ready { result, .. } => prost::Message::encoded_len(result),
                 PlanSlot::InFlight(_) => 0,
             })
             .sum();
@@ -372,19 +403,10 @@ impl Instance {
     fn adaptive_metadata_required_reason(&self) -> Option<String> {
         self.adaptive_metadata_reason
             .get_or_init(|| {
-                if let Some(protocol) = self.info.protocol.as_ref()
-                    && (protocol_feature_list_has_amt(protocol.reader_features.as_ref())
-                        || protocol_feature_list_has_amt(protocol.writer_features.as_ref()))
-                {
-                    return Some("table protocol enables adaptiveMetadata-preview".into());
-                }
-                match crate::hint::adaptive_metadata_state_reason(&self.snapshot) {
-                    Ok(Some(reason)) => Some(reason.into()),
-                    Ok(None) => None,
-                    Err(why) => Some(format!(
-                        "snapshot hint export failed while checking adaptiveMetadata state: {why}"
-                    )),
-                }
+                adaptive_metadata_required_reason_from_hint_state(
+                    self.info.protocol.as_ref(),
+                    crate::hint::adaptive_metadata_state_reason(&self.snapshot),
+                )
             })
             .clone()
     }
@@ -465,6 +487,7 @@ struct BuildInputs {
     target: Target,
     build_key: Option<BuildKey>,
     expected: Option<proto::LogSegmentInfo>,
+    engine_name: String,
     /// Cached instance to build incrementally from.
     base: Option<Arc<Instance>>,
     io: IoSource,
@@ -776,6 +799,7 @@ impl SnapshotStore for L1Cache {
             None,
             table.to_string(),
             self.tick(),
+            String::new(),
             None,
         ));
         self.insert(&key, inst);
@@ -846,7 +870,7 @@ impl SnapshotStore for L1Cache {
             .flatten()
             .find(|i| i.seg_hex == seg_id)
             .and_then(|i| match i.plans.lock().unwrap().get(spec_hash) {
-                Some(PlanSlot::Ready(r)) => Some(r.clone()),
+                Some(PlanSlot::Ready { result, .. }) => Some(result.clone()),
                 _ => None,
             }))
     }
@@ -864,10 +888,13 @@ impl SnapshotStore for L1Cache {
             .flatten()
             .find(|i| i.seg_hex == seg_id)
             .ok_or("L1 plans need a cached instance")?;
-        inst.plans
-            .lock()
-            .unwrap()
-            .insert(spec_hash.to_string(), PlanSlot::Ready(plan.clone()));
+        inst.plans.lock().unwrap().insert(
+            spec_hash.to_string(),
+            PlanSlot::Ready {
+                result: plan.clone(),
+                creator_engine: String::new(),
+            },
+        );
         Ok(PlanPut::Stored)
     }
 
@@ -1273,10 +1300,13 @@ impl Core {
             };
             match store.get_plan(seg, spec).await {
                 Ok(Some(plan)) => {
-                    inst.plans
-                        .lock()
-                        .unwrap()
-                        .insert(spec.clone(), PlanSlot::Ready(plan));
+                    inst.plans.lock().unwrap().insert(
+                        spec.clone(),
+                        PlanSlot::Ready {
+                            result: plan,
+                            creator_engine: String::new(),
+                        },
+                    );
                     report.plans += 1;
                 }
                 Ok(None) => {}
@@ -1512,12 +1542,14 @@ impl Core {
         let (key, location, url) = Self::table_key(&table)?;
         let io = self.authorize(req.auth.as_ref(), &key, &url).await?;
         let target = parse_target(req.at.as_ref())?;
+        let engine_name = request_engine_name(req.client.as_ref());
         let (instance, resolved_by) = self
             .resolve_instance(
                 &key,
                 &location,
                 &target,
                 req.expected_log_segment.as_ref(),
+                &engine_name,
                 port,
                 &io,
             )
@@ -1533,7 +1565,10 @@ impl Core {
             if let Some(reason) = &amt_plan_gate {
                 plans.push(Self::unsupported_amt_plan(reason));
             } else {
-                plans.push(self.plan_for(&instance, spec, port, &io).await?);
+                plans.push(
+                    self.plan_for(&instance, spec, &engine_name, port, &io)
+                        .await?,
+                );
             }
         }
         let plan_us = plan_started.elapsed().as_micros() as i64;
@@ -1625,13 +1660,14 @@ impl Core {
         } else {
             catalog_target(r.version, parse_log_tail(&staged_tail)?)
         };
+        let engine_name = request_engine_name(req.client.as_ref());
         if r.instance_id == self.instance_id {
             self.counters
                 .ref_same_instance
                 .fetch_add(1, Ordering::Relaxed);
         }
         let (instance, _) = self
-            .resolve_instance(&key, &location, &target, Some(seg), port, &io)
+            .resolve_instance(&key, &location, &target, Some(seg), &engine_name, port, &io)
             .await?;
         if instance.segment_id.as_ref() != Some(&wanted) {
             return Err(stale_ref(format!(
@@ -1647,7 +1683,8 @@ impl Core {
         {
             Self::unsupported_amt_plan(&reason)
         } else {
-            self.plan_for(&instance, spec, port, &io).await?
+            self.plan_for(&instance, spec, &engine_name, port, &io)
+                .await?
         };
         let plan_us = plan_started.elapsed().as_micros() as i64;
         instance.last_used.store(self.tick(), Ordering::Relaxed);
@@ -1689,8 +1726,9 @@ impl Core {
             ),
         };
         let path_based = req.catalog_latest.is_none();
+        let engine_name = request_engine_name(req.client.as_ref());
         let resolved = self
-            .resolve_instance(&key, &location, &target, None, port, &io)
+            .resolve_instance(&key, &location, &target, None, &engine_name, port, &io)
             .await;
         // Without catalog_latest the server can only see the published filesystem latest. For a
         // catalog-managed table that is not the table's latest: refuse (the client falls back to
@@ -1766,10 +1804,11 @@ impl Core {
         location: &str,
         target: &Target,
         expected: Option<&proto::LogSegmentInfo>,
+        engine_name: &str,
         port: &Arc<StreamPort>,
         io: &IoSource,
     ) -> Result<(Arc<Instance>, proto::ResolveKind), ServerError> {
-        match self.resolve(key, location, target, expected, port, io) {
+        match self.resolve(key, location, target, expected, engine_name, port, io) {
             Resolution::Hit(inst) => Ok((inst, proto::ResolveKind::CacheHit)),
             Resolution::Wait(job, coalesced) => {
                 let outcome = job.wait().await;
@@ -1792,6 +1831,7 @@ impl Core {
         location: &str,
         target: &Target,
         expected: Option<&proto::LogSegmentInfo>,
+        engine_name: &str,
         port: &Arc<StreamPort>,
         io: &IoSource,
     ) -> Resolution {
@@ -1855,9 +1895,12 @@ impl Core {
             };
             if let Some(inst) = hit {
                 inst.last_used.store(self.tick(), Ordering::Relaxed);
+                self.counters
+                    .record_snapshot_hit(engine_name, &inst.creator_engine);
                 return Resolution::Hit(inst);
             }
             if let Some(job) = st.inflight.get(bk) {
+                self.counters.record_snapshot_miss(engine_name);
                 job.channel.join(port.clone());
                 self.counters
                     .builds_coalesced
@@ -1880,6 +1923,7 @@ impl Core {
             Target::Latest { .. } => st.live_latest(key).map(|e| e.instance.clone()),
             Target::CatalogLatest { .. } => None,
         };
+        self.counters.record_snapshot_miss(engine_name);
         let channel = OpChannel::new(
             port.clone(),
             target_version,
@@ -1906,6 +1950,7 @@ impl Core {
                 target: target.clone(),
                 build_key,
                 expected: expected.cloned(),
+                engine_name: engine_name.to_string(),
                 base,
                 io: io.clone(),
             },
@@ -2037,6 +2082,7 @@ impl Core {
             catalog_tail,
             l2_table_key(&key.0, &key.1),
             self.tick(),
+            String::new(),
             encoded_hint.map(Ok),
         )))
     }
@@ -2190,6 +2236,7 @@ impl Core {
             target,
             build_key,
             expected,
+            engine_name,
             base,
             io,
         } = inputs;
@@ -2353,6 +2400,7 @@ impl Core {
                 catalog_tail,
                 staged_tail,
                 is_latest,
+                engine_name,
                 started,
             );
             // Write to L2 before releasing the lock, so replicas waiting on it find the result.
@@ -2410,6 +2458,7 @@ impl Core {
         catalog_tail: Option<TailId>,
         staged_tail: bool,
         is_latest: bool,
+        creator_engine: String,
         started: Instant,
     ) -> Result<(BuildOutcome, L2Write), ServerError> {
         match built? {
@@ -2465,6 +2514,7 @@ impl Core {
                     catalog_tail,
                     l2_table_key(&key.0, &key.1),
                     self.tick(),
+                    creator_engine,
                     hint.clone(),
                 ));
                 if cacheable {
@@ -2521,15 +2571,22 @@ impl Core {
         self: &Arc<Self>,
         instance: &Arc<Instance>,
         spec: &proto::ScanPlanSpec,
+        engine_name: &str,
         port: &Arc<StreamPort>,
         io: &IoSource,
     ) -> Result<proto::ScanPlanResult, ServerError> {
-        let key = spec_hash(spec);
+        let spec =
+            normalize_spec_for_snapshot(spec, &instance.info).map_err(ServerError::internal)?;
+        let key = spec_hash(&spec);
         let job = {
             let mut plans = instance.plans.lock().unwrap();
             match plans.get(&key) {
-                Some(PlanSlot::Ready(r)) => {
-                    let mut r = r.clone();
+                Some(PlanSlot::Ready {
+                    result,
+                    creator_engine,
+                }) => {
+                    self.counters.record_plan_hit(engine_name, creator_engine);
+                    let mut r = result.clone();
                     r.cache_hit = true;
                     return Ok(r);
                 }
@@ -2546,7 +2603,14 @@ impl Core {
                     );
                     let job = Job::new(channel);
                     plans.insert(key.clone(), PlanSlot::InFlight(job.clone()));
-                    self.spawn_plan(job.clone(), instance.clone(), spec.clone(), key, io.clone());
+                    self.spawn_plan(
+                        job.clone(),
+                        instance.clone(),
+                        spec,
+                        key,
+                        engine_name.to_string(),
+                        io.clone(),
+                    );
                     job
                 }
             }
@@ -2562,6 +2626,7 @@ impl Core {
         instance: Arc<Instance>,
         spec: proto::ScanPlanSpec,
         key: String,
+        engine_name: String,
         io: IoSource,
     ) {
         let core = self.clone();
@@ -2575,11 +2640,14 @@ impl Core {
                 match l2.get_plan(&instance.seg_hex, &key).await {
                     Ok(Some(r)) => {
                         core.counters.l2_plan_hits.fetch_add(1, Ordering::Relaxed);
-                        instance
-                            .plans
-                            .lock()
-                            .unwrap()
-                            .insert(key, PlanSlot::Ready(r.clone()));
+                        core.counters.record_plan_hit(&engine_name, "");
+                        instance.plans.lock().unwrap().insert(
+                            key,
+                            PlanSlot::Ready {
+                                result: r.clone(),
+                                creator_engine: String::new(),
+                            },
+                        );
                         job.complete(Ok(proto::ScanPlanResult {
                             cache_hit: true,
                             ..r
@@ -2588,9 +2656,15 @@ impl Core {
                     }
                     Ok(None) => {
                         core.counters.l2_plan_misses.fetch_add(1, Ordering::Relaxed);
+                        core.counters.record_plan_miss(&engine_name);
                     }
-                    Err(e) => core.l2_error("get plan", &e),
+                    Err(e) => {
+                        core.l2_error("get plan", &e);
+                        core.counters.record_plan_miss(&engine_name);
+                    }
                 }
+            } else {
+                core.counters.record_plan_miss(&engine_name);
             }
             let result = match io.get().await {
                 Err(e) => Err(e),
@@ -2630,7 +2704,13 @@ impl Core {
                 let mut plans = instance.plans.lock().unwrap();
                 match &result {
                     Ok(r) if !tainted => {
-                        plans.insert(key.clone(), PlanSlot::Ready(r.clone()));
+                        plans.insert(
+                            key.clone(),
+                            PlanSlot::Ready {
+                                result: r.clone(),
+                                creator_engine: engine_name.clone(),
+                            },
+                        );
                     }
                     _ => {
                         plans.remove(&key);
@@ -2763,6 +2843,41 @@ mod tests {
 
     use super::*;
 
+    fn protocol(features: &[&str]) -> proto::Protocol {
+        proto::Protocol {
+            min_reader_version: 3,
+            min_writer_version: 7,
+            reader_features: Some(proto::FeatureList {
+                features: features.iter().map(|s| s.to_string()).collect(),
+            }),
+            writer_features: Some(proto::FeatureList {
+                features: features.iter().map(|s| s.to_string()).collect(),
+            }),
+        }
+    }
+
+    #[test]
+    fn snapshot_hint_probe_error_does_not_require_amt_without_protocol_amt() {
+        let reason = adaptive_metadata_required_reason_from_hint_state(
+            Some(&protocol(&["deletionVectors"])),
+            Err("to_snapshot_hint: log compaction files are not supported".into()),
+        );
+        assert_eq!(reason, None);
+    }
+
+    #[test]
+    fn snapshot_hint_probe_error_still_requires_amt_with_protocol_amt() {
+        let reason = adaptive_metadata_required_reason_from_hint_state(
+            Some(&protocol(&["adaptiveMetadata-preview"])),
+            Err("to_snapshot_hint: log compaction files are not supported".into()),
+        )
+        .expect("protocol AMT gates plans even if the hint probe errors");
+        assert!(
+            reason.contains("adaptiveMetadata-preview"),
+            "unexpected reason: {reason}"
+        );
+    }
+
     #[test]
     fn snapshot_hint_encode_failure_is_nonfatal() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2782,6 +2897,7 @@ mod tests {
             None,
             "test-table".into(),
             0,
+            String::new(),
             Some(Err("forced encode failure".into())),
         );
         let client = proto::ClientInfo {

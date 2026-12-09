@@ -60,6 +60,9 @@ url = "2"
 prost-build = "0.13"
 tonic-build = "0.12"
 
+[features]
+udt-in-dev = ["delta_kernel/udt-in-dev"]
+
 [dev-dependencies]
 # `test-utils` exposes the in-process `SyncPlanExecutor` the loopback test client runs ops with.
 delta_kernel = { path = "../kernel", default-features = false, features = [
