@@ -17,6 +17,10 @@ members = [
     "unity-catalog-delta-client-api", # WIP: transport-agnostic UC client API traits
     "xtask",
 ]
+exclude = [
+    "delta-kernel-server",
+    "delta-kernel-server/no-amt-decoder-test",
+]
 # note that in addition to the members above, the workspace includes examples:
 # - inspect-table
 # - read-table-changes
